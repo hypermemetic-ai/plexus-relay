@@ -1,0 +1,59 @@
+--- a/plexus-rt.ts
++++ b/plexus-rt.ts
+@@ -180,4 +180,6 @@
+ /// Bytes out, bytes in. A WebSocket, a pipe, a worker's port, or `pair()`.
+ export interface Channel {
++  /// Output items a stream on this transport will buffer after this read.
++  streamWindow?(method: string, taken: number, largestFrame: number): number;
+   /// This transport preserves a complete binary message, including arbitrary octets.
+   readonly binaryInput?: boolean;
+@@ -222,8 +224,8 @@
+ /// How many items a caller says it will take before it has taken any, and
+ /// how many it takes before saying so again.
+-export const WINDOW = 256, TOP_UP = 128;
++export const WINDOW = 2, TOP_UP = 1;
+
+ type Wire = { code: string; message?: string; data?: Json };
+-type Sink = { item(body: Json): void; end(): void; fail(f: Wire): void };
++type Sink = { item(body: Json, bytes: number): void; end(): void; fail(f: Wire): void };
+ type Send = (kind: number, body?: Json, raw?: boolean) => void;
+ type Sender = { grant(n: number): void; stop(): void };
+@@ -387,5 +389,5 @@
+         if (n > 0) call.acknowledgeBytes = undefined;
+         call.input?.grant(n);
+-      } else if (kind === Kind.item) call.sink.item(c.body(bytes));
++      } else if (kind === Kind.item) call.sink.item(c.body(bytes), bytes.length);
+       else if (kind === Kind.end) {
+         this.calls.delete(c.call);
+@@ -493,12 +495,14 @@
+       [Symbol.asyncIterator]() {
+         const ready: Json[] = [];
++        const window = self.channel.streamWindow;
++        let largest = 0, outstanding = 1;
+         let done = false, failed: Error | undefined, wake: (() => void) | undefined;
+         const poke = () => { wake?.(); wake = undefined; };
+         const id = self.open(method, params, {
+-          item: (b) => { ready.push(b); poke(); },
++          item: (b, bytes) => { largest = Math.max(largest, bytes); ready.push(b); poke(); },
+           end: () => { done = true; poke(); },
+           fail: (f) => { if (signal?.aborted) ready.length = 0; failed = failedFrom(f, failure); done = true; poke(); },
+         }, input, signal, format, traceparent);
+-        if (!done) self.send(id, Kind.credit, WINDOW - 1);   // the open itself carries credit for one
++        if (!window && !done) self.send(id, Kind.credit, WINDOW - 1);   // the open itself carries credit for one
+         let taken = 0;
+         return {
+@@ -507,5 +511,13 @@
+             if (ready.length) {
+               // Every few items taken, say the activation may write that many more.
+-              if (++taken % TOP_UP === 0 && !done) self.send(id, Kind.credit, TOP_UP);
++              taken++;
++              if (window && !done) {
++                outstanding--;
++                const target = window(method, taken, largest);
++                if (outstanding <= target / 2 && outstanding < target) {
++                  self.send(id, Kind.credit, target - outstanding);
++                  outstanding = target;
++                }
++              } else if (taken % TOP_UP === 0 && !done) self.send(id, Kind.credit, TOP_UP);
+               return { value: ready.shift(), done: false };
+             }

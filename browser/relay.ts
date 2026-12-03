@@ -199,13 +199,15 @@ export async function openDevice(connection: Connection, user: string, destinati
   type Opened = { bytes?: Uint8Array; offset: bigint } | { message: StoredMessage } | { removed: true };
 
   async function* messages(signal?: AbortSignal, channel = false) {
-    const cursor = await store.run((_client, s) => {
+    let cursor = await store.run((_client, s) => {
       if (!s.joined) throw new Error("Device has not joined");
       return { result: BigInt(s.cursor) };
     });
     try {
       for await (const entry of watch(outbox.watch(cursor), signal)) {
-        await gap(entry.offset);
+        // This reader owns the cursor. Only a discontinuity needs a separate
+        // transaction to persist and report the missing range.
+        if (entry.offset > cursor + 1n) await gap(entry.offset);
         const opened = await store.run<Opened | undefined>((endpoint, s) => {
           if (entry.offset <= BigInt(s.cursor)) return { result: undefined };
           const client = endpoint();
@@ -241,6 +243,7 @@ export async function openDevice(connection: Connection, user: string, destinati
             sealed: encode(entry.sealed), text };
           return { result: { message }, message, save: true };
         });
+        if (entry.offset > cursor) cursor = entry.offset;
         if (opened && "removed" in opened) throw new Error("This device was removed by the machine");
         if (opened) yield opened;
       }
@@ -266,14 +269,20 @@ export async function openDevice(connection: Connection, user: string, destinati
   // before posting, without leaving an RPC frame for a later page to resend.
   function post(bytes: Uint8Array) {
     return store.lock("send", async () => {
-      await deliverPending();
-      const sealed = await store.run((endpoint, state) => {
+      const seal = () => store.run((endpoint, state) => {
         if (!state.joined) throw new Error("Device has not joined");
+        if (state.pendingText !== undefined) return { result: undefined };
         const client = endpoint();
         const sealed = client.seal_bytes(bytes);
         client.acknowledge(sealed);
         return { result: sealed, save: true };
       });
+      let sealed = await seal();
+      if (!sealed) {
+        await deliverPending();
+        sealed = await seal();
+        if (!sealed) throw new Error("Pending text send did not complete");
+      }
       return relay.send(destination, sealed);
     });
   }

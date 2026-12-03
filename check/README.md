@@ -65,6 +65,75 @@ The first test runs the stand-in through `relay run`, writes from the owner's te
 
 The second test rejects an unknown program, the executable path as a program name, and unlisted folders reached through a symlink or `..`. It starts the listed program through the page and joins with `relay join`. It changes the device to watch-only while the stream is open, checks that new output arrives and input is refused, then removes the device. The local terminal continues to receive and type. The child's input transcript and the interrupted browser stream verify which messages reached each endpoint.
 
+## Channel throughput and latency
+
+On 2026-12-03 the original RELAY-10 terminal check took 41.29 s before editing the channel. That check includes a live flood, 72 writes and a replay. The table compares revision `b142f48` with the windowed channel on the same Ryzen 9 5900X, using Node 24.20.0, Playwright 1.62.1, Chromium 151.0.7922.34 and the debug service with its usual capture enabled.
+
+| Measured interval | Before | After |
+| --- | ---: | ---: |
+| RELAY-10 live flood, from the owner's command to the page seeing the completion marker | 21,660 ms | 1,141 ms |
+| RELAY-10 replay from the saved screen offset | 20,243 ms | 399 ms |
+| RELAY-10 live through verified replay, including transition | 41,949 ms | 1,567 ms |
+| Service DB/WAL syncs during that interval, count / time in syscall | 3,035 / 3,554 ms | 129 / 125 ms |
+| Local DB/WAL syncs during that interval, count / time in syscall | 3,140 / 3,276 ms | 129 / 111 ms |
+| 2,000 ordered lines visible on the paired page | 2,611.9 ms | 233.1 ms |
+| Keystroke to visible child response, p95 of 20 probes | 2,623.6 ms | 168.4 ms |
+| Time in the child's single PTY write for those 2,000 lines | 20 ms | 18 ms |
+| Ordered stream items/s with 50 ms added each way | 4.4 | 623.7 |
+| Isolated delayed `echo.say`, upper median of ten calls | 278.1 ms | 148.2 ms |
+
+For the DB/WAL rows, a libc timing wrapper recorded real `fsync` and `fdatasync` calls on the service and daemon separately. The original and revised builds ran the same terminal assertions. A separate Chromium profile timed the browser's state operations from flood through replay. Originally it made 5,942 `DeviceStore.run` calls totaling 23.35 s, including lock waits, OPFS, Web Crypto, IndexedDB and Wasm. Strict write transactions accounted for 2,972 commits and 1.24 s. MLS restore, open, seal and snapshot together took 1.96 s. In the revised run, 93 strict writes took 0.20 s, and `DeviceStore.run` totaled 1.66 s. These timings can overlap across operations and processes.
+
+The 2,000-line test disables terminal echo and checks every numbered line and each matching child response. The page types once per 100 lines as it reads the flood. The first windowed implementation took 614.4 ms for the output but 406.6 ms for typing p95. A trace showed the initial three one-item credit round trips each taking about 80 ms. Prefetching after the first consumed terminal record removed those waits. Three consecutive runs displayed all lines in 205.5–221.7 ms with typing p95 of 165.9–179.1 ms. A later single-machine run missed the typing target at 662.3 ms p95 with 789.7 ms to display the flood and 106 ms in the child write. The next three runs measured 137.6–182.8 ms p95 and 223.8–238.5 ms for the flood. These wall-clock thresholds are sensitive to scheduling and disk contention.
+
+In review on the same day, five runs on a quiet machine all passed, with typing p95 of 150.4–201.6 ms. Five runs with one CPU spinner per hardware thread (24) all missed the 250 ms target, with typing p95 of 403.7–559.6 ms. All five still displayed the 2,000 lines in order, in 653.3–822.8 ms.
+
+The slow-line test adds 50 ms to each outer WebSocket message independently in each direction, allowing propagation to overlap. It validates ordered items for at least four seconds after warm-up.
+
+The paused-page tests compare the sizes of actual MLS seals with the service's SQLite rows. Sixteen small entries filled the entry window at 958 channel bytes (3,534 bytes of ciphertext). A fragmented 6 MiB call filled all 4,194,304 channel bytes across five entries (4,195,134 bytes of ciphertext). The log stayed stationary until the reader resumed, then the replies were verified in full. A separate test lets the page continue opening entries but stops its application iterator after eight items. The native source stops at 260 produced items until the application reads again.
+
+Run the focused checks individually after building the daemon and browser. They also run at the end of `check/run.sh`.
+
+```sh
+TMPDIR="$PWD/target" node --test check/terminal-performance.test.mjs
+TMPDIR="$PWD/target" node --test check/channel-performance.test.mjs
+```
+
+The final channel and terminal regression files passed all seven and both tests respectively. The unmodified replay-injection test hit SQLite's writer lock once while installing its fixture trigger during a parallel run. It subsequently passed five isolated runs and the complete channel check. Both mixed-version pairings also passed the terminal access and removal check. The browser build applies the credit hook to its own copy of the pinned TypeScript runtime. A future upstream per-stream credit option could replace that patch. These results used the existing locus and Rust Plexus implementations.
+
+### Commands for this measurement
+
+Run from `simple-relay/`. The `target/` profile scripts were disposable instrumented copies of the test and its fixture. The acceptance and regression tests in `check/` run directly from the checkout.
+
+| Command | Observed result |
+| --- | --- |
+| `TMPDIR="$PWD/target" node --test --test-name-pattern='late paired' check/terminal.test.mjs` | Original check passed in 41.29 s |
+| `TMPDIR="$PWD/target" node --test --test-name-pattern='late paired' target/profile-terminal.test.mjs` | Browser store/MLS profiles passed before and after |
+| `TMPDIR="$PWD/target" node --test target/terminal-performance.test.mjs` | Original build failed typing p95 at 2,623.6 ms |
+| `TMPDIR="$PWD/target" node --test target/slow-before.test.mjs` | Original build failed throughput at 4.4 frames/s |
+| `cargo build --locked --target-dir target -p simple-relay -p local-relay` and `cargo build --locked --target-dir target --example check-service` | Both crates and the fixture built |
+| `npm --prefix browser run build` and `npm --prefix browser run test:contract` | Browser built, both generated-client contracts passed |
+| `cargo test --locked --target-dir target -p local-relay --lib -- channel::tests device_access::tests` | Eight passed |
+| `TMPDIR="$PWD/target" cargo test --locked --target-dir target -p local-relay --test terminal` | Both passed |
+| `TMPDIR="$PWD/target" node --test check/channel.test.mjs` | Seven passed on the final run. Sequential calls measured 49.1 ms median and 51.7 ms p95 |
+| `TMPDIR="$PWD/target" node --test --test-name-pattern="unsealed input" check/channel.test.mjs` | Five consecutive isolated passes |
+| `TMPDIR="$PWD/target" node --test check/terminal.test.mjs` | Both passed |
+| `TMPDIR="$PWD/target" node --test --test-name-pattern='aborted open\|lost send reply\|transfers its outbox reader' check/relay.test.mjs check/prototype.test.mjs` | Three passed |
+| `TMPDIR="$PWD/target" node --test check/channel-performance.test.mjs` | Five passed. An earlier test snapshot raced the durable append. The final test waits for saturation and verifies every ciphertext size against SQLite |
+| `TMPDIR="$PWD/target" node --test check/terminal-performance.test.mjs` | Final run passed. The repeat measurements and misses appear above |
+| `cargo fmt -p simple-relay -p local-relay -- --check` and `git diff --check` | Both passed |
+
+For the additional SQLite profile, the scratch directory used `prof="$PWD/target/sqlite-profile"` and `base="$prof/old/w/simple-relay"`. These commands built the original sources and executed both profiles. Both terminal runs passed their assertions.
+
+```sh
+git archive b142f48 | tar -x -C "$base"
+CARGO_BUILD_BUILD_DIR="$prof/obj" cargo build --locked --offline --manifest-path "$base/Cargo.toml" --target-dir "$base/target" -p local-relay --bin relay
+browser/node_modules/.bin/tsc -p "$base/browser/tsconfig.json"
+cc -Wall -Wextra -O2 -fPIC -shared -o "$prof/sync.so" "$prof/sync.c" -ldl
+bash "$prof/run.sh"
+python3 target/sqlite-profile/report.py
+```
+
 ## Native build and regression checks
 
 All commands below ran from `simple-relay/` on 2026-12-03.

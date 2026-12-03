@@ -20,12 +20,9 @@ for name in simple-relay outbox echo locus; do
 done
 cargo build --locked --target wasm32-unknown-unknown --release --manifest-path "$mls/browser/Cargo.toml"
 "$bindgen" --target web --out-dir build/pkg "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/plexus_mls_browser.wasm"
-# Credit counts complete items. On a durable log a single item may already be
-# many MiB. Use a two-item window in this page's copy of the pinned runtime.
-# Fail the build if the runtime's tuning point changes.
-credit='export const WINDOW = 256, TOP_UP = 128;'
-grep -Fqx "$credit" "$runtime/plexus-rt.ts"
-sed "s/^$credit$/export const WINDOW = 2, TOP_UP = 1;/" "$runtime/plexus-rt.ts" > build/plexus-rt.ts
+# Apply the device's credit policy to our copy of the pinned runtime.
+cp "$runtime/plexus-rt.ts" build/
+(cd "$root" && git apply --directory=browser/build browser/stream-credit.patch)
 cp "$runtime/dist/plexus_proto_web.wasm" dist/
 cp "$host/engine/js/host.js" dist/
 cp build/pkg/* dist/pkg/
