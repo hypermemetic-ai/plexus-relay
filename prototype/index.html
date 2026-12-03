@@ -1,0 +1,27 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Relay prototype</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
+<body data-view="opening">
+<header><span class="mark">Relay</span><span class="where">prototype, this machine only</span></header>
+<main>
+  <h1 id="title" aria-live="polite">Opening.</h1>
+  <section id="pair" hidden>
+    <label for="token">Paste the pairing string from your terminal</label>
+    <textarea id="token" rows="4" spellcheck="false" autocomplete="off"></textarea>
+    <button id="join">Touch your key to pair</button>
+    <p class="note" id="pairnote" role="status"></p>
+  </section>
+  <section id="elsewhere" hidden><p>This conversation is open in another tab.</p><button id="take">Use it here</button></section>
+  <section id="talk" hidden>
+    <ol id="log" aria-live="polite"></ol>
+    <form id="form"><label class="sr" for="text">Message</label><input id="text" autocomplete="off" maxlength="2000" placeholder="Write something secret"><button>Send</button></form>
+  </section>
+  <aside id="held" hidden aria-label="What the relay holds">
+    <p class="cap">What the relay holds</p><dl id="facts"></dl><div id="bytes"></div>
+  </aside>
+  <i id="thread" aria-hidden="true"></i>
+  <section id="bench" hidden>
+    <div><p class="cap">Laptop</p><button id="power" aria-pressed="true">On</button><span id="link" role="status"></span></div>
+    <div><p class="cap">Line</p><button id="slow" aria-pressed="false">Normal</button></div>
+    <div class="wide"><p class="cap">Check</p><button id="check">Search the relay for my words</button><div id="result" role="status"></div></div>
+  </section>
+</main></body></html>

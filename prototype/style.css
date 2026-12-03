@@ -1,0 +1,52 @@
+@font-face{font-family:G;src:url(/fonts/geist-latin.woff2);font-weight:100 900}
+@font-face{font-family:M;src:url(/fonts/geist-mono-latin.woff2);font-weight:100 900}
+/* Colour contract: red marks words a person can read. Nothing else is red. */
+:root{--paper:#f3f1ec;--ink:#161513;--soft:#69655d;--rule:#cfcac0;--read:#b3261e;--u:8px;--g:24px;
+ --go:cubic-bezier(.2,.7,.1,1);color-scheme:light dark}
+@media(prefers-color-scheme:dark){:root{--paper:#141311;--ink:#efece5;--soft:#a09a8f;--rule:#38352f;--read:#ff8a7d}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--paper);color:var(--ink);font:400 17px/1.5 G,system-ui,sans-serif}
+header{display:flex;gap:16px;align-items:baseline;padding:20px clamp(16px,4vw,64px);font-size:14px}
+.mark{font-weight:700}.where,.cap,.note,dt,.state,#link{color:var(--soft);font-size:14px}
+.cap{margin:0 0 8px}.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+main{position:relative;display:grid;grid-template-columns:repeat(12,minmax(0,1fr));column-gap:var(--g);
+ padding:0 clamp(16px,4vw,64px) 48px;max-width:1520px}
+h1{grid-column:1/11;margin:clamp(24px,7vh,88px) 0 clamp(32px,7vh,80px) -.055em; /* hangs so its stem meets the text edge */
+ font-weight:640;font-size:clamp(52px,10.5vw,164px);line-height:.88;letter-spacing:-.062em;text-wrap:balance;view-transition-name:title}
+[data-view=talk] h1{font-size:clamp(40px,5.6vw,84px);margin-block:clamp(8px,2vh,24px) clamp(24px,4vh,48px);grid-column:1/8}
+#pair,#elsewhere{grid-column:6/12;max-width:540px;view-transition-name:work}
+#pair label{display:block;margin-bottom:8px}
+textarea,input{width:100%;font:inherit;color:inherit;background:none;border:0;border-bottom:2px solid var(--ink);border-radius:0;padding:10px 0}
+textarea{font:13px/1.6 M,monospace;resize:vertical;word-break:break-all}
+button{font:inherit;font-weight:560;min-height:44px;padding:0 18px;color:var(--paper);background:var(--ink);border:0;border-radius:2px;cursor:pointer;position:relative;overflow:hidden;transition:transform .12s var(--go)}
+#form button{flex:none}#log li[data-dir=outbox] .state{display:none}
+button:active{transform:translateY(1px)}button:disabled{cursor:default}
+button[aria-disabled=true]{cursor:default;opacity:.72}
+:focus-visible{outline:2px solid currentColor;outline-offset:4px}button:focus-visible{outline-color:var(--ink)}
+#pair button{margin-top:24px}.note{min-height:3em;margin:16px 0 0}.note.bad{color:var(--ink);font-weight:560}
+#talk{grid-column:1/7;display:flex;flex-direction:column;min-height:46vh;view-transition-name:work}
+#log{list-style:none;margin:0;padding:0;flex:1;max-height:48vh;overflow:auto;overscroll-behavior:contain}
+#log li{padding:10px 0;display:grid;grid-template-columns:72px 1fr;cursor:pointer;border-top:1px solid var(--rule)}
+#log li[data-dir=outbox]{grid-template-columns:120px 1fr}
+#log .who{font-size:14px;color:var(--soft);padding-top:3px}#log .say{color:var(--read);font-size:21px;line-height:1.35;overflow-wrap:anywhere}
+#log .state{grid-column:2;min-height:21px}#log li.on .who{color:var(--ink);font-weight:650}
+#log li.gap{display:block;color:var(--soft);font-size:14px;cursor:default}
+#form{display:flex;gap:16px;margin-top:24px}#text{font-size:21px;color:var(--read)}#text::placeholder{color:var(--soft)}
+#held{grid-column:8/13;align-self:start;min-height:46vh;min-width:0}
+#facts{display:grid;grid-template-columns:104px 1fr;gap:2px 16px;margin:0 0 20px;font-size:14px}dd{margin:0;font-family:M,monospace;overflow-wrap:anywhere}
+#bytes{font:13px/1.75 M,monospace;overflow-wrap:anywhere;max-height:36vh;overflow:auto;transform-origin:0 0}
+#thread{position:absolute;height:1px;background:var(--ink);transform-origin:0 50%;transform:scaleX(0);pointer-events:none;left:0;top:0}
+#bench{grid-column:1/-1;display:grid;grid-template-columns:subgrid;margin-top:clamp(40px,8vh,96px);row-gap:24px}
+#bench>div{grid-column:span 2}#bench>.wide{grid-column:8/13}
+#bench button[aria-pressed],#check{background:none;color:var(--ink);box-shadow:inset 0 0 0 1px var(--ink)}
+#bench button[aria-pressed=true]{background:var(--ink);color:var(--paper)}#power[aria-pressed=false]{box-shadow:inset 0 0 0 1px var(--rule)}
+#link{display:block;margin-top:8px;min-height:1.5em}
+table{border-collapse:collapse;width:100%;margin-top:16px;font-size:15px}th,td{text-align:left;font-weight:400;padding:6px 0;border-top:1px solid var(--rule)}th{color:var(--soft);font-size:14px}
+.verdict{font-size:28px;font-weight:640;letter-spacing:-.03em;margin:16px 0 0}
+.wait::after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;background:currentColor;transform-origin:0 0;animation:run 1.4s var(--go) infinite}
+@keyframes run{0%{transform:scaleX(0)}60%{transform:scaleX(1);transform-origin:0 0}61%{transform-origin:100% 0}100%{transform:scaleX(0);transform-origin:100% 0}}
+::view-transition-group(title),::view-transition-group(work){animation-duration:.52s;animation-timing-function:cubic-bezier(.2,.7,.1,1)}
+@media(max-width:760px){h1,[data-view=talk] h1,#pair,#elsewhere,#talk,#held{grid-column:1/-1}#pair{padding-left:16.6%}
+ #talk{min-height:0}#held{margin:40px 0 0 16.6%;min-height:0}#log{max-height:52vh}#bench>div{grid-column:span 6}#bench>.wide{grid-column:1/-1}#thread{display:none}
+ [data-view=talk] h1{margin-bottom:24px}}
+@media(prefers-reduced-motion:reduce){*,::view-transition-group(*){animation:none!important;transition:none!important}.wait::after{transform:none;opacity:.5}}
