@@ -108,7 +108,19 @@ async fn served_ir_pins_the_surface_and_opaque_byte_types() {
             .unwrap()["record"]
             .clone()
     };
-    assert_eq!(record(&root, "destination"), keys);
+    assert_eq!(
+        record(&root, "destination"),
+        json!([
+            {"name":"user","type":"user-id"}, {"name":"destination","type":"string"},
+            {"name":"connected","type":"bool"}, {"name":"last-gap","type":{"option":"inbox-gap"}}
+        ])
+    );
+    assert_eq!(
+        record(&root, "inbox-gap"),
+        json!([
+            {"name":"after","type":"u64"}, {"name":"first","type":"u64"}
+        ])
+    );
     assert_eq!(
         record(&root, "destination-page"),
         json!([

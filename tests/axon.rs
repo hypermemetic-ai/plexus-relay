@@ -171,14 +171,16 @@ impl Fixture {
                 0,
             )
             .await;
-        assert_eq!(answer, json!({"user": who.pin, "destination": destination}));
+        assert_eq!(
+            answer,
+            json!({"user": who.pin, "destination": destination, "connected":false})
+        );
     }
 }
 
 #[tokio::test]
 async fn axon_reads_the_same_outbox_after_a_process_restart() {
-    // The outbox writer lives in the store in RELAY-2. Run it in a process
-    // whose PLEXUS_DATA points to this fixture without changing other tests' environment.
+    // Seed this storage/readback fixture in its own process so PLEXUS_DATA stays local to it.
     if let Ok(count) = std::env::var("RELAY_TEST_SEED_OUTBOX") {
         let owner = Identity::from_key_file("alice.key").unwrap();
         let store = RelayStore::open();
@@ -303,7 +305,7 @@ async fn axon_hides_foreign_destinations_in_the_child_list_and_search() {
         let first = f.call(&url, &f.alice, &[method, "--limit", "1"], 0).await;
         assert_eq!(
             first["items"],
-            json!([{"user": f.alice.pin, "destination":"laptop"}])
+            json!([{"user": f.alice.pin, "destination":"laptop","connected":false}])
         );
         let cursor = first["next"].as_str().unwrap();
         let second = f
@@ -316,7 +318,7 @@ async fn axon_hides_foreign_destinations_in_the_child_list_and_search() {
             .await;
         assert_eq!(
             second,
-            json!({"items":[{"user": f.alice.pin, "destination":"phone"}]})
+            json!({"items":[{"user": f.alice.pin, "destination":"phone","connected":false}]})
         );
     }
     let bob_page = f
@@ -324,7 +326,7 @@ async fn axon_hides_foreign_destinations_in_the_child_list_and_search() {
         .await;
     assert_eq!(
         bob_page,
-        json!({"items":[{"user": f.bob.pin, "destination":"private"}]})
+        json!({"items":[{"user": f.bob.pin, "destination":"private","connected":false}]})
     );
     for destination in ["private", "missing"] {
         for filters in [
@@ -363,7 +365,7 @@ async fn axon_hides_foreign_destinations_in_the_child_list_and_search() {
         .await;
     assert_eq!(
         own,
-        json!({"items":[{"user":f.alice.pin,"destination":"phone"}]})
+        json!({"items":[{"user":f.alice.pin,"destination":"phone","connected":false}]})
     );
 }
 

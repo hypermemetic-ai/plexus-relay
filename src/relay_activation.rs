@@ -7,9 +7,16 @@ pub mod simple_relay {
 
     pub type UserId = String;
 
+    pub struct InboxGap {
+        pub after: u64,
+        pub first: u64,
+    }
+
     pub struct Destination {
         pub user: UserId,
         pub destination: String,
+        pub connected: bool,
+        pub last_gap: Option<InboxGap>,
     }
 
     pub struct DestinationPage {
@@ -48,6 +55,8 @@ pub mod simple_relay {
             Ok(Destination {
                 user: who.principal().into(),
                 destination: name,
+                connected: false,
+                last_gap: None,
             })
         }
 
@@ -100,20 +109,13 @@ pub mod simple_relay {
             after: Option<String>,
             limit: u32,
         ) -> Result<DestinationPage, RelayError> {
-            let (names, next) = self.store.list(
+            let (items, next) = self.store.destinations(
                 who.principal(),
                 user.as_deref(),
                 destination.as_deref(),
                 after.as_deref(),
                 limit,
             )?;
-            let items = names
-                .into_iter()
-                .map(|destination| Destination {
-                    user: who.principal().into(),
-                    destination,
-                })
-                .collect();
             Ok(DestinationPage { items, next })
         }
     }

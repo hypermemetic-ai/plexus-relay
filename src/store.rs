@@ -1,6 +1,8 @@
 //! Admissions and the two durable, independent logs of each destination.
-use plexus::{Store, store as sql};
+use crate::simple_inbox::SimpleInbox;
+use plexus::{PeerInterface, Store, store as sql};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -22,6 +24,11 @@ CREATE TABLE IF NOT EXISTS admissions (
     destination TEXT NOT NULL,
     public_key TEXT NOT NULL UNIQUE,
     UNIQUE (user, destination)
+);
+CREATE TABLE IF NOT EXISTS inbox_gaps (
+    admission INTEGER PRIMARY KEY REFERENCES admissions(id) ON DELETE CASCADE,
+    after_offset INTEGER NOT NULL,
+    first_retained INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS receipts (
     admission INTEGER NOT NULL REFERENCES admissions(id) ON DELETE CASCADE,
@@ -72,13 +79,77 @@ pub struct StoredEntry {
     pub sealed: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub struct Admission {
+    pub id: i64,
+    pub user: String,
+    pub destination: String,
+}
+
+type InboxClient = <SimpleInbox as PeerInterface>::Client;
+
+struct Peer {
+    admission: i64,
+    token: Arc<()>,
+    client: InboxClient,
+}
+
+struct Held {
+    peer: Arc<Peer>,
+    changes: watch::Sender<()>,
+}
+
+type Sessions = Arc<Mutex<HashMap<String, Held>>>;
+
+/// Removing or replacing the map entry closes the old session's wakeup channel.
+pub struct Session {
+    sessions: Sessions,
+    key: String,
+    peer: Arc<Peer>,
+    inbox: watch::Receiver<()>,
+}
+
+impl Session {
+    pub fn client(&self) -> &InboxClient {
+        &self.peer.client
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.inbox.clone()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut inbox = self.subscribe();
+        while inbox.changed().await.is_ok() {}
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions
+            .get(&self.key)
+            .is_some_and(|s| Arc::ptr_eq(&s.peer, &self.peer))
+        {
+            sessions.remove(&self.key);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RelayStore {
     db: Arc<Mutex<Store>>,
+    sessions: Sessions,
     changed: watch::Sender<()>,
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
+
+fn sql_offset(offset: u64) -> Result<sql::Value> {
+    Ok(i64::try_from(offset)
+        .map_err(|e| sql::Error(e.to_string()))?
+        .into())
+}
 
 fn now() -> Result<i64> {
     let elapsed = SystemTime::now()
@@ -110,6 +181,7 @@ impl RelayStore {
         Self {
             db: Arc::new(Mutex::new(Store::open("relay", SCHEMA))),
             changed: watch::channel(()).0,
+            sessions: Sessions::default(),
         }
     }
 
@@ -152,15 +224,102 @@ impl RelayStore {
         Ok(())
     }
 
+    /// Pins for the listener's next TLS handshake.
+    pub fn accepted_keys(&self) -> Result<Vec<String>> {
+        Ok(self
+            .db()?
+            .query("SELECT public_key FROM admissions", &[], |row| row.get(0))?)
+    }
+
+    pub fn admission(&self, key: &str) -> Result<Admission> {
+        self.db()?
+            .query_one(
+                "SELECT id, user, destination FROM admissions WHERE public_key = ?",
+                &[key.into()],
+                |row| {
+                    Ok(Admission {
+                        id: row.get(0)?,
+                        user: row.get(1)?,
+                        destination: row.get(2)?,
+                    })
+                },
+            )?
+            .ok_or(StoreError::NoSuchDestination)
+    }
+
+    /// The handshake and offer may have crossed a forget or a new accept.
+    pub fn install(
+        &self,
+        key: &str,
+        id: i64,
+        client: InboxClient,
+        token: &Arc<()>,
+    ) -> Result<Session> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if self.admission(key)?.id != id {
+            return Err(StoreError::NoSuchDestination);
+        }
+        let (changes, inbox) = watch::channel(());
+        let peer = Arc::new(Peer {
+            admission: id,
+            token: token.clone(),
+            client,
+        });
+        sessions.insert(
+            key.into(),
+            Held {
+                peer: peer.clone(),
+                changes,
+            },
+        );
+        Ok(Session {
+            sessions: self.sessions.clone(),
+            key: key.into(),
+            peer,
+            inbox,
+        })
+    }
+
+    /// Append only while this authenticated session still owns the admission.
+    pub fn post(&self, key: &str, id: i64, token: &Arc<()>, sealed: &[u8]) -> Result<u64> {
+        // Hold the session lock through commit, so a retired session cannot write after replacement.
+        let sessions = self.sessions.lock().unwrap();
+        if !sessions
+            .get(key)
+            .is_some_and(|s| s.peer.admission == id && Arc::ptr_eq(&s.peer.token, token))
+        {
+            return Err(StoreError::NoSuchDestination);
+        }
+        self.append(id, Direction::Outbox, sealed)
+    }
+
     pub fn forget(&self, owner: &str, name: &str) -> Result<()> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let key: String = self
+            .db()?
+            .query_one(
+                "DELETE FROM admissions WHERE user = ? AND destination = ? RETURNING public_key",
+                &[owner.into(), name.into()],
+                |row| row.get(0),
+            )?
+            .ok_or(StoreError::NoSuchDestination)?;
+        sessions.remove(&key);
+        self.changed.send_replace(());
+        Ok(())
+    }
+
+    /// Publish retention loss before the remote gap acknowledgement can be lost to a drop.
+    pub fn record_gap(&self, id: i64, after: u64, first: u64) -> Result<()> {
         let count = self.db()?.execute(
-            "DELETE FROM admissions WHERE user = ? AND destination = ?",
-            &[owner.into(), name.into()],
+            "INSERT INTO inbox_gaps(admission, after_offset, first_retained)
+             SELECT id, ?, ? FROM admissions WHERE id = ?
+             ON CONFLICT(admission) DO UPDATE SET after_offset = excluded.after_offset,
+                                                  first_retained = excluded.first_retained",
+            &[sql_offset(after)?, sql_offset(first)?, id.into()],
         )?;
         if count == 0 {
             return Err(StoreError::NoSuchDestination);
         }
-        self.changed.send_replace(());
         Ok(())
     }
 
@@ -183,9 +342,24 @@ impl RelayStore {
         after: Option<&str>,
         limit: u32,
     ) -> Result<(Vec<String>, Option<String>)> {
+        let (rows, next) = self.destinations(owner, user, destination, after, limit)?;
+        Ok((rows.into_iter().map(|row| row.destination).collect(), next))
+    }
+
+    pub(crate) fn destinations(
+        &self,
+        owner: &str,
+        user: Option<&str>,
+        destination: Option<&str>,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<crate::simple_relay::Destination>, Option<String>)> {
+        use crate::simple_relay::{Destination, InboxGap};
         let limit = limit.clamp(1, PAGE_LIMIT);
-        let mut names = self.db()?.query(
-            "SELECT destination FROM admissions
+        let sessions = self.sessions.lock().unwrap();
+        let mut rows = self.db()?.query(
+            "SELECT id, destination, public_key, after_offset, first_retained FROM admissions
+             LEFT JOIN inbox_gaps ON admission = id
              WHERE user = ?1 AND (?2 IS NULL OR user = ?2)
                AND (?3 IS NULL OR destination = ?3) AND (?4 IS NULL OR destination > ?4)
              ORDER BY destination LIMIT ?5",
@@ -196,15 +370,31 @@ impl RelayStore {
                 after.into(),
                 (limit + 1).into(),
             ],
-            |row| row.get(0),
+            |row| {
+                let id: i64 = row.get(0)?;
+                let key = row.get::<String>(2)?;
+                let last_gap = match row.get::<Option<i64>>(3)? {
+                    Some(after) => Some(InboxGap {
+                        after: after as u64,
+                        first: row.get::<i64>(4)? as u64,
+                    }),
+                    None => None,
+                };
+                Ok(Destination {
+                    user: owner.into(),
+                    destination: row.get(1)?,
+                    connected: sessions.get(&key).is_some_and(|s| s.peer.admission == id),
+                    last_gap,
+                })
+            },
         )?;
-        let next = if names.len() > limit as usize {
-            names.pop();
-            names.last().cloned()
+        let next = if rows.len() > limit as usize {
+            rows.pop();
+            rows.last().map(|row| row.destination.clone())
         } else {
             None
         };
-        Ok((names, next))
+        Ok((rows, next))
     }
 
     pub fn append(&self, id: i64, direction: Direction, sealed: &[u8]) -> Result<u64> {
@@ -269,8 +459,16 @@ impl RelayStore {
                 Ok(Some(offset))
             })?
             .ok_or(StoreError::NoSuchDestination)?;
-        if direction == Direction::Outbox {
-            self.changed.send_replace(());
+        match direction {
+            Direction::Outbox => {
+                self.changed.send_replace(());
+            }
+            Direction::Inbox => {
+                let sessions = self.sessions.lock().unwrap();
+                if let Some(session) = sessions.values().find(|s| s.peer.admission == id) {
+                    session.changes.send_replace(());
+                }
+            }
         }
         Ok(offset as u64)
     }
@@ -505,6 +703,56 @@ mod tests {
         );
         assert_eq!(store.append(new, Direction::Inbox, b"new").unwrap(), 1);
         assert_eq!(store.read(new, Direction::Outbox, 0, 1).unwrap().0, []);
+    }
+
+    #[tokio::test]
+    async fn retired_session_and_stale_handshake_cannot_write_a_new_outbox() {
+        let (_dir, store) = test_store();
+        let key = "key-c";
+        let client = || SimpleInbox::client(plexus::Connection::new(plexus::pair().0, None).0);
+        let install = |id, token: &Arc<()>| store.install(key, id, client(), token);
+        store.accept("jo", "desk", key).unwrap();
+        let id = store.admission(key).unwrap().id;
+        let old_token = Arc::new(());
+        let old = install(id, &old_token).unwrap();
+        let replacement_token = Arc::new(());
+        let replacement = install(id, &replacement_token).unwrap();
+        assert!(old.subscribe().has_changed().is_err());
+        drop(old);
+        assert_eq!(
+            store.post(key, id, &old_token, b"stale"),
+            Err(StoreError::NoSuchDestination)
+        );
+        assert_eq!(
+            store.post(key, id, &replacement_token, b"current").unwrap(),
+            1
+        );
+
+        store.record_gap(id, 1, 5).unwrap();
+        store.forget("jo", "desk").unwrap();
+        assert!(replacement.subscribe().has_changed().is_err());
+        store.accept("alex", "desk", key).unwrap();
+        let new_id = store.admission(key).unwrap().id;
+        let new_token = Arc::new(());
+        let _current = install(new_id, &new_token).unwrap();
+        assert!(matches!(
+            install(id, &Arc::new(())),
+            Err(StoreError::NoSuchDestination)
+        ));
+        drop(replacement);
+        for target in [id, new_id] {
+            assert_eq!(
+                store.post(key, target, &replacement_token, b"stale"),
+                Err(StoreError::NoSuchDestination)
+            );
+        }
+        let (rows, _) = store.destinations("alex", None, None, None, 1).unwrap();
+        assert!(rows[0].connected);
+        assert!(rows[0].last_gap.is_none());
+        assert_eq!(store.post(key, new_id, &new_token, b"new").unwrap(), 1);
+        let entries = store.read(new_id, Direction::Outbox, 0, 10).unwrap().0;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].sealed, b"new");
     }
 
     #[test]

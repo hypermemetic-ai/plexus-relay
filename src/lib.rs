@@ -1,3 +1,4 @@
+pub mod door;
 pub mod simple_inbox;
 pub mod store;
 

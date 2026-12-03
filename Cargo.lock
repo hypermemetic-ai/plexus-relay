@@ -511,6 +511,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "local-relay"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "futures",
+ "plexus",
+ "rusqlite",
+ "serde_json",
+ "simple-relay",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"

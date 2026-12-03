@@ -1,0 +1,726 @@
+//! Exercise the production public service, private door, and local relay over pinned WSS.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::future::LocalBoxFuture;
+use local_relay::LocalRelay;
+use plexus::tls::{Dial, Identity};
+use plexus::{Caller, Connection, PeerInterface, Server, peer};
+use rusqlite::Connection as Sql;
+use serde_json::{Value, json};
+use simple_relay::door::{IDLE_PROBE, RPC_TIMEOUT, door_interface, relay_door::RelayDoor};
+use simple_relay::simple_inbox::{self, InboxError, LocalInbox, SimpleInbox};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::time::{sleep, timeout};
+
+const RELAY: u8 = 255;
+const ALICE: u8 = 201;
+const BOB: u8 = 202;
+const LAPTOP: u8 = 1;
+const NAME: &str = "laptop";
+const WAIT: Duration = Duration::from_secs(15);
+
+fn key(seed: u8) -> Identity {
+    Identity::from_seed([seed; 32]).unwrap()
+}
+
+fn service_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(bin) = std::env::var_os("SIMPLE_RELAY_BIN") {
+            return bin.into();
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let status = std::process::Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args([
+                "build",
+                "--locked",
+                "--target-dir",
+                "target",
+                "--bin",
+                "simple-relay",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        root.join("target/debug/simple-relay")
+    })
+}
+
+struct Fixture {
+    dir: TempDir,
+    door: OnceLock<SocketAddr>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        for (name, seed) in [("relay.key", RELAY), ("local.key", LAPTOP)] {
+            std::fs::write(dir.path().join(name), [seed; 32]).unwrap();
+        }
+        Self {
+            dir,
+            door: OnceLock::new(),
+        }
+    }
+
+    fn door_url(&self) -> String {
+        format!("wss://{}/", self.door.get().unwrap())
+    }
+
+    async fn start(&self, users: &[u8]) -> (Child, String) {
+        let mut cmd = Command::new(service_bin());
+        cmd.arg("--data")
+            .arg(self.dir.path().join("relay"))
+            .args(["--wss", "127.0.0.1:0", "--key-file"])
+            .arg(self.dir.path().join("relay.key"))
+            .env(
+                "SIMPLE_RELAY_DOOR",
+                self.door
+                    .get()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "127.0.0.1:0".into()),
+            )
+            .kill_on_drop(true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for user in users {
+            cmd.args(["--allow-key", key(*user).principal()]);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let mut errors = BufReader::new(child.stderr.take().unwrap()).lines();
+        let bound = timeout(WAIT, async {
+            while let Some(line) = errors.next_line().await.unwrap() {
+                if let Some(addr) = line
+                    .strip_prefix("local relay door wss://")
+                    .and_then(|s| s.strip_suffix('/'))
+                {
+                    return addr.parse::<SocketAddr>().unwrap();
+                }
+                eprintln!("{line}");
+            }
+            panic!("relay exited before binding its peer listener");
+        })
+        .await
+        .expect("door WSS URL");
+        assert_eq!(*self.door.get_or_init(|| bound), bound);
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = errors.next_line().await {
+                eprintln!("{line}");
+            }
+        });
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let url = timeout(WAIT, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("public WSS URL");
+        assert!(url.starts_with("wss://"), "{url}");
+        (child, url)
+    }
+
+    fn local_dir(&self, seed: u8) -> PathBuf {
+        self.dir.path().join(format!("local-{seed}"))
+    }
+
+    fn local(&self, user: u8, seed: u8, name: &str) -> LocalRelay {
+        LocalRelay::open(
+            &self.local_dir(seed),
+            &key(seed),
+            key(RELAY).principal(),
+            key(user).principal(),
+            name,
+        )
+        .unwrap()
+    }
+
+    fn local_process(&self) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_local-relay"))
+            .arg("--data")
+            .arg(self.local_dir(LAPTOP))
+            .arg("--key-file")
+            .arg(self.dir.path().join("local.key"))
+            .args([
+                "--server-key",
+                key(RELAY).principal(),
+                "--user",
+                key(ALICE).principal(),
+                "--destination",
+                NAME,
+                "--url",
+                &self.door_url(),
+            ])
+            .kill_on_drop(true)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn kept(&self, seed: u8) -> Vec<(u64, Vec<u8>)> {
+        let db = Sql::open(self.local_dir(seed).join("local.db")).unwrap();
+        db.prepare("SELECT offset, sealed FROM entries ORDER BY offset")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+}
+
+async fn person(url: &str, seed: u8) -> Connection {
+    let (channel, _) = Dial::new(&key(seed), key(RELAY).principal())
+        .unwrap()
+        .connect(url)
+        .await
+        .unwrap();
+    let (conn, driver) = Connection::new(channel, None);
+    tokio::spawn(driver);
+    conn
+}
+
+async fn call(c: &Connection, path: &str, args: Value) -> Value {
+    let answer = timeout(WAIT, c.call(path, args)).await.unwrap().unwrap();
+    serde_json::from_str(answer.get()).unwrap()
+}
+
+async fn accept(c: &Connection, name: &str, seed: u8) {
+    call(
+        c,
+        "simple_relay.accept",
+        json!({"name":name,"key":key(seed).principal()}),
+    )
+    .await;
+}
+
+async fn send(c: &Connection, data: &[u8]) -> u64 {
+    call(
+        c,
+        "simple_relay.send",
+        json!({"destination":NAME,"sealed":STANDARD.encode(data)}),
+    )
+    .await
+    .as_u64()
+    .unwrap()
+}
+
+async fn destination(c: &Connection) -> Value {
+    call(c, "simple_relay.destinations", json!({"limit":1})).await["items"][0].clone()
+}
+
+async fn connected(c: &Connection, expected: bool) {
+    timeout(WAIT, async {
+        while destination(c).await["connected"] != expected {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("destination status");
+}
+
+async fn outbox(c: &Connection, user: u8, name: &str) -> Vec<(u64, Vec<u8>)> {
+    let path = format!(
+        "simple_relay.outbox[user={},destination={name}].read",
+        key(user).principal()
+    );
+    call(c, &path, json!({"after":0,"limit":100})).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["offset"].as_u64().unwrap(),
+                STANDARD.decode(row["sealed"].as_str().unwrap()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+async fn await_echo(c: &Connection, user: u8, count: usize) -> Vec<(u64, Vec<u8>)> {
+    timeout(WAIT, async {
+        loop {
+            let rows = outbox(c, user, NAME).await;
+            if rows.len() >= count {
+                return rows;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("outbox echo")
+}
+
+fn signal(child: &Child, signal: &str) {
+    assert!(
+        std::process::Command::new("kill")
+            .args([signal, &child.id().unwrap().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+async fn offer(
+    f: &Fixture,
+    server: Server,
+) -> std::io::Result<(Connection, tokio::task::JoinHandle<std::io::Result<()>>)> {
+    let (channel, pin) = Dial::new(&key(LAPTOP), key(RELAY).principal())?
+        .connect(&f.door_url())
+        .await?;
+    let (conn, driver) = peer::connect(
+        channel,
+        peer::Side::Dial,
+        Caller::new(pin),
+        Arc::new(server),
+        &door_interface(key(ALICE).principal(), NAME),
+    )
+    .await?;
+    Ok((conn, tokio::spawn(driver)))
+}
+
+/// Same activation name, different deliver parameter.
+mod incompatible {
+    #[plexus::activation]
+    pub mod simple_inbox {
+        use plexus::{Bytes, Caller};
+        pub struct SimpleInbox;
+        pub enum InboxError {
+            Forbidden,
+            UnexpectedOffset,
+            CouldNotKeep,
+        }
+        impl SimpleInbox {
+            pub fn position(&self, caller: &Caller, admission: u64) -> Result<u64, InboxError> {
+                let _ = (caller, admission);
+                Ok(0)
+            }
+            pub fn gap(&self, caller: &Caller, first: u64) -> Result<u64, InboxError> {
+                let _ = caller;
+                Ok(first.saturating_sub(1))
+            }
+            pub fn deliver(
+                &self,
+                caller: &Caller,
+                offset: String,
+                sealed: Bytes,
+            ) -> Result<u64, InboxError> {
+                let _ = (caller, sealed);
+                offset.parse().map_err(|_| InboxError::UnexpectedOffset)
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn unknown_key_is_refused_before_the_peer_offer() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let unknown = Dial::new(&key(77), key(RELAY).principal()).unwrap();
+    assert!(
+        timeout(WAIT, unknown.connect(&f.door_url()))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    // A proved, accepted key gets through the same TLS listener.
+    let known = Dial::new(&key(LAPTOP), key(RELAY).principal()).unwrap();
+    assert!(known.connect(&f.door_url()).await.is_ok());
+}
+
+#[tokio::test]
+async fn different_deliver_signature_is_refused_before_post() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let mut server = Server::new();
+    incompatible::simple_inbox::serve(
+        incompatible::simple_inbox::SimpleInbox,
+        &mut server,
+        SimpleInbox::NAMESPACE,
+    );
+    let (conn, driver) = offer(&f, server).await.unwrap();
+    assert!(RelayDoor::client(conn).post(vec![77]).await.is_err());
+    let _ = timeout(WAIT, driver)
+        .await
+        .expect("refused session was closed")
+        .unwrap();
+    assert_eq!(destination(&alice).await["connected"], false);
+    assert!(outbox(&alice, ALICE, NAME).await.is_empty());
+}
+
+#[tokio::test]
+async fn offline_entries_arrive_once_in_order_and_echo_on_reconnect() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let expected = vec![(1, vec![0, 255]), (2, vec![]), (3, vec![33])];
+    for (offset, bytes) in &expected {
+        assert_eq!(send(&alice, bytes).await, *offset);
+    }
+    assert_eq!(send(&alice, &expected[0].1).await, 1);
+    // Exercise the age check on one-hour-old entries without sleeping an hour.
+    let db = Sql::open(f.dir.path().join("relay/relay.db")).unwrap();
+    assert_eq!(
+        db.execute("UPDATE entries SET at=at-3600 WHERE direction=0", [])
+            .unwrap(),
+        3
+    );
+    assert_eq!(destination(&alice).await["connected"], false);
+    let mut local = f.local_process();
+    assert_eq!(await_echo(&alice, ALICE, 3).await, expected);
+    local.kill().await.unwrap();
+    connected(&alice, false).await;
+    let _local = f.local_process();
+    assert_eq!(send(&alice, &[4]).await, 4);
+    let mut all = expected;
+    all.push((4, vec![4]));
+    assert_eq!(await_echo(&alice, ALICE, 4).await, all);
+    assert_eq!(f.kept(LAPTOP), all);
+}
+
+#[tokio::test]
+async fn relay_restarts_after_append_and_local_dials_again() {
+    let f = Fixture::new();
+    let (mut service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let local = f.local_process();
+    connected(&alice, true).await;
+    signal(&local, "-STOP");
+    assert_eq!(send(&alice, &[42]).await, 1);
+    assert!(f.kept(LAPTOP).is_empty());
+    service.kill().await.unwrap();
+    signal(&local, "-CONT");
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    let expected = vec![(1, vec![42])];
+    assert_eq!(await_echo(&alice, ALICE, 1).await, expected);
+    assert_eq!(f.kept(LAPTOP), expected);
+}
+
+#[tokio::test]
+async fn silent_session_expires_and_the_same_key_replaces_it() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let local = f.local_process();
+    connected(&alice, true).await;
+    assert_eq!(send(&alice, &[8]).await, 1);
+    assert_eq!(await_echo(&alice, ALICE, 1).await, [(1, vec![8])]);
+    signal(&local, "-STOP");
+    // Duplicate sends wake the relay without providing a new entry to deliver.
+    // They must not defer an idle position probe indefinitely.
+    let writer = alice.clone();
+    let (stop, mut done) = tokio::sync::oneshot::channel();
+    let sending = tokio::spawn(async move {
+        let mut sends = 0;
+        loop {
+            assert_eq!(send(&writer, &[8]).await, 1);
+            sends += 1;
+            tokio::select! {
+                _ = &mut done => return sends,
+                _ = sleep(Duration::from_millis(100)) => {}
+            }
+        }
+    });
+    timeout(
+        IDLE_PROBE + RPC_TIMEOUT + Duration::from_millis(200),
+        connected(&alice, false),
+    )
+    .await
+    .expect("silent open socket must expire within the probe interval and timeout");
+    stop.send(()).unwrap();
+    assert!(sending.await.unwrap() > 1);
+    let _replacement = f.local_process();
+    connected(&alice, true).await;
+    assert_eq!(send(&alice, &[9]).await, 2);
+    assert_eq!(
+        await_echo(&alice, ALICE, 2).await,
+        [(1, vec![8]), (2, vec![9])]
+    );
+}
+
+#[tokio::test]
+async fn retention_gap_is_durable_visible_and_delivery_resumes() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    assert_eq!(send(&alice, &[1]).await, 1);
+    assert_eq!(send(&alice, &[2]).await, 2);
+    let db = Sql::open(f.dir.path().join("relay/relay.db")).unwrap();
+    // Age the first accepted inbox entry; the production retention sweep runs on read.
+    assert_eq!(
+        db.execute("UPDATE entries SET at=0 WHERE direction=0 AND offset=1", [])
+            .unwrap(),
+        1
+    );
+    let mut local = f.local_process();
+    assert_eq!(await_echo(&alice, ALICE, 1).await, [(1, vec![2])]);
+    local.kill().await.unwrap();
+    let output = local.wait_with_output().await.unwrap();
+    let notice = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        notice.contains("offsets 1 through 1") && notice.contains("first available is 2"),
+        "{notice}"
+    );
+    let local_db = Sql::open(f.local_dir(LAPTOP).join("local.db")).unwrap();
+    let (from, first): (i64, i64) = local_db
+        .query_row("SELECT missing_from,first FROM gaps", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!((from, first), (1, 2));
+    let gap = destination(&alice).await;
+    assert_eq!(gap["last-gap"], json!({"after":0,"first":2}));
+    let _local = f.local_process();
+    assert_eq!(send(&alice, &[3]).await, 3);
+    assert_eq!(
+        await_echo(&alice, ALICE, 2).await,
+        [(1, vec![2]), (2, vec![3])]
+    );
+    assert_eq!(f.kept(LAPTOP), [(2, vec![2]), (3, vec![3])]);
+}
+
+#[tokio::test]
+async fn first_claimant_cannot_receive_the_local_relays_bytes() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[BOB, ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    let bob = person(&url, BOB).await;
+    accept(&bob, NAME, LAPTOP).await;
+    assert_eq!(send(&bob, &[0xb0]).await, 1);
+    let local = f.local(ALICE, LAPTOP, NAME);
+    assert!(
+        timeout(WAIT, local.session(&f.door_url()))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(destination(&bob).await["connected"], false);
+    assert!(outbox(&bob, BOB, NAME).await.is_empty());
+    assert!(f.kept(LAPTOP).is_empty());
+
+    call(&bob, "simple_relay.forget", json!({"name":NAME})).await;
+    accept(&alice, "wrong-name", LAPTOP).await;
+    assert!(
+        timeout(WAIT, local.session(&f.door_url()))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(destination(&alice).await["connected"], false);
+    call(&alice, "simple_relay.forget", json!({"name":"wrong-name"})).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let url = f.door_url();
+    let task = tokio::spawn(async move { local.run(&url).await });
+    assert_eq!(send(&alice, &[0xa1]).await, 1);
+    assert_eq!(await_echo(&alice, ALICE, 1).await, [(1, vec![0xa1])]);
+    task.abort();
+}
+
+struct Empty;
+
+impl LocalInbox for Empty {
+    fn position(&self, _: u64) -> Result<u64, InboxError> {
+        Ok(0)
+    }
+    fn gap(&self, _: u64) -> Result<u64, InboxError> {
+        Err(InboxError::UnexpectedOffset)
+    }
+    fn keep(&self, _: u64, _: plexus::Bytes) -> LocalBoxFuture<'_, Result<u64, InboxError>> {
+        Box::pin(async { Err(InboxError::CouldNotKeep) })
+    }
+}
+
+fn inbox_server(local: impl LocalInbox) -> Server {
+    let mut server = Server::new();
+    simple_inbox::serve(
+        SimpleInbox::new(key(RELAY).principal().into(), local),
+        &mut server,
+        SimpleInbox::NAMESPACE,
+    );
+    server
+}
+
+#[derive(Debug, PartialEq)]
+enum InboxCall {
+    Position(u64),
+    Deliver(u64),
+}
+
+/// A receiver that exposes the interval between a durable keep and its reply.
+struct InterruptedInbox {
+    spool: PathBuf,
+    calls: tokio::sync::mpsc::UnboundedSender<InboxCall>,
+    withhold_reply: bool,
+}
+
+impl LocalInbox for InterruptedInbox {
+    fn position(&self, _: u64) -> Result<u64, InboxError> {
+        let after = std::fs::read_dir(&self.spool).unwrap().count() as u64;
+        self.calls.send(InboxCall::Position(after)).unwrap();
+        Ok(after)
+    }
+
+    fn gap(&self, _: u64) -> Result<u64, InboxError> {
+        Err(InboxError::UnexpectedOffset)
+    }
+
+    fn keep(
+        &self,
+        offset: u64,
+        sealed: plexus::Bytes,
+    ) -> LocalBoxFuture<'_, Result<u64, InboxError>> {
+        Box::pin(async move {
+            use std::io::Write;
+            let file = self.spool.join(offset.to_string());
+            // create_new also makes a duplicate delivery fail instead of hiding it.
+            let mut output = std::fs::File::create_new(file).unwrap();
+            output.write_all(&sealed).unwrap();
+            output.sync_all().unwrap();
+            self.calls.send(InboxCall::Deliver(offset)).unwrap();
+            if self.withhold_reply {
+                return std::future::pending().await;
+            }
+            Ok(offset)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_lost_delivery_reply_resumes_from_the_receivers_position() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    assert_eq!(send(&alice, &[10]).await, 1);
+    assert_eq!(send(&alice, &[20]).await, 2);
+    let spool = f.dir.path().join("received");
+    std::fs::create_dir(&spool).unwrap();
+    for (after, offset) in [(0, 1), (1, 2)] {
+        let (calls, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let receiver = InterruptedInbox {
+            spool: spool.clone(),
+            calls,
+            withhold_reply: offset == 1,
+        };
+        let (_conn, driver) = offer(&f, inbox_server(receiver)).await.unwrap();
+        for expected in [InboxCall::Position(after), InboxCall::Deliver(offset)] {
+            assert_eq!(
+                timeout(WAIT, observed.recv()).await.unwrap().unwrap(),
+                expected
+            );
+        }
+        // The first deliver future has kept the bytes and will never return.
+        // Tear down the wire, forcing a new position query over a new TLS session.
+        driver.abort();
+        let _ = driver.await;
+        connected(&alice, false).await;
+    }
+    assert_eq!(std::fs::read(spool.join("1")).unwrap(), [10]);
+    assert_eq!(std::fs::read(spool.join("2")).unwrap(), [20]);
+}
+
+#[tokio::test]
+async fn callback_reaches_only_its_own_outbox_and_expires_on_forget() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE, BOB]).await;
+    let alice = person(&url, ALICE).await;
+    let bob = person(&url, BOB).await;
+    accept(&alice, NAME, LAPTOP).await;
+    accept(&bob, NAME, 2).await;
+    let (conn, _driver) = offer(&f, inbox_server(Empty)).await.unwrap();
+    connected(&alice, true).await;
+    let places = call(&conn, "_tree", json!({})).await;
+    let places = places.as_array().unwrap();
+    assert_eq!(places.len(), 1);
+    assert_eq!(places[0]["place"], RelayDoor::NAMESPACE);
+    let ir = call(&conn, &format!("{}._ir", RelayDoor::NAMESPACE), json!({})).await;
+    let methods = ir["methods"].as_array().unwrap();
+    assert_eq!(methods.len(), 1);
+    assert_eq!(methods[0]["name"], "post");
+    assert!(
+        ir["types"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ty| ty["name"] == methods[0]["fails"])
+    );
+
+    let post = RelayDoor::client(conn.clone());
+    assert_eq!(post.post(vec![1]).await.unwrap(), 1);
+    let read = format!(
+        "simple_relay.outbox[user={},destination={NAME}].read",
+        key(BOB).principal()
+    );
+    for (path, args) in [
+        (read.as_str(), json!({"after":0,"limit":1})),
+        (
+            "simple_relay.send",
+            json!({"destination":NAME,"sealed":"eA=="}),
+        ),
+    ] {
+        assert_eq!(
+            conn.call(path, args).await.unwrap_err().code(),
+            Some("not-found")
+        );
+    }
+    assert_eq!(outbox(&alice, ALICE, NAME).await, [(1, vec![1])]);
+    assert!(outbox(&bob, BOB, NAME).await.is_empty());
+    let (new_session, _driver) = offer(&f, inbox_server(Empty)).await.unwrap();
+    let current = RelayDoor::client(new_session);
+    assert_eq!(current.post(vec![2]).await.unwrap(), 2);
+    assert!(post.post(vec![3]).await.is_err());
+    assert_eq!(destination(&alice).await["connected"], true);
+    call(&alice, "simple_relay.forget", json!({"name":NAME})).await;
+    accept(&bob, "replacement", LAPTOP).await;
+    assert!(current.post(vec![3]).await.is_err());
+    assert!(outbox(&bob, BOB, "replacement").await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hundred_connected_relays_keep_their_own_logs_outside_the_tree() {
+    let f = Fixture::new();
+    let users: Vec<u8> = (101..=200).collect();
+    let (_service, url) = f.start(&users).await;
+    let mut clients = Vec::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    for (local, user) in (1..=100).zip(users) {
+        let c = person(&url, user).await;
+        accept(&c, NAME, local).await;
+        let relay = f.local(user, local, NAME);
+        let door = f.door_url();
+        tasks.spawn(async move { relay.run(&door).await });
+        clients.push((local, user, c));
+    }
+    for (_, _, c) in &clients {
+        connected(c, true).await;
+    }
+    let tree = call(&clients[0].2, "_tree", json!({})).await;
+    let places = tree
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["place"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(places, ["simple_relay", "simple_relay.outbox"]);
+    for (local, _, c) in &clients {
+        assert_eq!(send(c, &[*local]).await, 1);
+    }
+    for (local, user, c) in &clients {
+        assert_eq!(await_echo(c, *user, 1).await, [(1, vec![*local])]);
+        assert_eq!(f.kept(*local), [(1, vec![*local])]);
+        assert_eq!(destination(c).await["connected"], true);
+    }
+}

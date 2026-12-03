@@ -1,0 +1,18 @@
+[package]
+name = "local-relay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+futures = "0.3"
+plexus = { path = "../../plexus", features = ["tls"] }
+rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
+simple-relay = { path = ".." }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "net", "process", "rt-multi-thread"] }

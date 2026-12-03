@@ -3,7 +3,10 @@ pub use simple_inbox::*;
 /// The local program owns its receive position and the state it advances with it.
 pub trait LocalInbox: Send + 'static {
     /// Last offset durably kept, or zero for an empty inbox.
-    fn position(&self) -> u64;
+    fn position(&self, admission: u64) -> Result<u64, InboxError>;
+
+    /// Record the missing range through first - 1 together with the cursor.
+    fn gap(&self, first: u64) -> Result<u64, InboxError>;
 
     /// Keep the entry and its position atomically before acknowledging the offset.
     fn keep(
@@ -52,8 +55,12 @@ mod simple_inbox {
             }
         }
 
-        pub fn position(&self) -> u64 {
-            self.local.position()
+        pub fn position(&self, admission: u64) -> Result<u64, InboxError> {
+            self.local.position(admission)
+        }
+
+        pub fn gap(&self, first: u64) -> Result<u64, InboxError> {
+            self.local.gap(first)
         }
 
         pub async fn deliver(&self, offset: u64, sealed: Bytes) -> Result<u64, InboxError> {
@@ -73,8 +80,12 @@ mod tests {
     struct Receiver(Arc<Mutex<Vec<Bytes>>>);
 
     impl LocalInbox for Receiver {
-        fn position(&self) -> u64 {
-            self.0.lock().unwrap().len() as u64
+        fn position(&self, _: u64) -> Result<u64, InboxError> {
+            Ok(self.0.lock().unwrap().len() as u64)
+        }
+
+        fn gap(&self, _: u64) -> Result<u64, InboxError> {
+            Err(InboxError::UnexpectedOffset)
         }
 
         fn keep(&self, offset: u64, sealed: Bytes) -> LocalBoxFuture<'_, Result<u64, InboxError>> {
@@ -110,21 +121,22 @@ mod tests {
         let relay = SimpleInbox::client(connect(server.clone(), "relay"));
         let other = SimpleInbox::client(connect(server, "another-service"));
         assert_eq!(
-            other.position().await.unwrap_err().code(),
+            other.position(1).await.unwrap_err().code(),
             Some("forbidden")
         );
         assert_eq!(
             other.deliver(1, vec![42]).await.unwrap_err().code(),
             Some("forbidden")
         );
-        assert_eq!(relay.position().await.unwrap(), 0);
+        assert_eq!(relay.position(1).await.unwrap(), 0);
+        assert_eq!(other.gap(3).await.unwrap_err().code(), Some("forbidden"));
         let sealed = vec![0, 255, 128];
         assert_eq!(relay.deliver(1, sealed.clone()).await.unwrap(), 1);
         assert_eq!(
             relay.deliver(3, vec![]).await.unwrap_err().code(),
             Some("unexpected-offset")
         );
-        assert_eq!(relay.position().await.unwrap(), 1);
+        assert_eq!(relay.position(1).await.unwrap(), 1);
         assert_eq!(local.0.lock().unwrap().as_slice(), &[sealed]);
     }
 }
