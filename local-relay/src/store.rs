@@ -88,11 +88,75 @@ impl Store {
         self.0.lock().expect("local store lock poisoned")
     }
 
+    pub fn begin_channel(&self, admission: u64, session: &[u8; 16]) -> Result<()> {
+        self.db().execute(
+            "INSERT INTO live_channel(admission,session) VALUES(?1,?2)",
+            params![admission, session],
+        )?;
+        Ok(())
+    }
+
+    pub fn seal(&self, admission: u64, bytes: &[u8]) -> Result<Vec<u8>> {
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sealed = crate::pairing::seal(&tx, admission, bytes)?;
+        tx.commit()?;
+        Ok(sealed)
+    }
+
+    /// A reset survives losing its post response, including a second crash
+    /// during recovery. Retrying it consumes no new MLS generation or offset.
+    pub fn channel_end(&self, admission: u64) -> Result<Option<Vec<u8>>> {
+        let mut db = self.db();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT session,ended FROM live_channel WHERE admission=?1",
+                [admission],
+                |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .optional()?;
+        let Some((id, pending)) = row else {
+            return Ok(None);
+        };
+        if pending.is_some() {
+            return Ok(pending);
+        }
+        let sealed = crate::pairing::seal(&tx, admission, &crate::channel::ended(&id))?;
+        tx.execute(
+            "UPDATE live_channel SET ended=?1 WHERE admission=?2",
+            params![sealed, admission],
+        )?;
+        tx.commit()?;
+        Ok(Some(sealed))
+    }
+
+    pub fn channel_ended(&self, admission: u64) -> Result<()> {
+        self.db().execute(
+            "DELETE FROM live_channel WHERE admission=?1 AND ended IS NOT NULL",
+            [admission],
+        )?;
+        Ok(())
+    }
+
     pub fn position(&self, admission: u64) -> Result<u64> {
         cursor(&self.db(), admission)
     }
 
+    #[cfg(test)]
     pub fn keep(&self, admission: u64, offset: u64, sealed: &[u8]) -> Result<Option<u64>> {
+        self.receive(admission, offset, sealed)
+            .map(|kept| kept.map(|_| offset))
+    }
+
+    /// The outer option distinguishes an unexpected offset. The inner packet
+    /// is delivered only once, after the MLS state and cursor both commit.
+    pub fn receive(
+        &self,
+        admission: u64,
+        offset: u64,
+        sealed: &[u8],
+    ) -> Result<Option<Option<crate::channel::Packet>>> {
         let mut db = self.db();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let position = cursor(&tx, admission)?;
@@ -104,19 +168,19 @@ impl Store {
                     |r| r.get::<_, bool>(0),
                 )
                 .optional()?;
-            return Ok((same == Some(true)).then_some(offset));
+            return Ok((same == Some(true)).then_some(None));
         }
         if position.checked_add(1) != Some(offset) {
             return Ok(None);
         }
-        crate::pairing::receive(&tx, admission, offset, sealed)?;
+        let packet = crate::pairing::receive(&tx, admission, offset, sealed)?;
         tx.execute(
             "INSERT INTO entries(admission,offset,sealed) VALUES(?1,?2,?3)",
             params![admission, offset, sealed],
         )?;
         advance(&tx, admission, offset)?;
         tx.commit()?;
-        Ok(Some(offset))
+        Ok(Some(packet))
     }
 
     pub fn gap(&self, admission: u64, first: u64) -> Result<Option<u64>> {

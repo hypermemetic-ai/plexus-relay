@@ -36,6 +36,12 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
             origin TEXT NOT NULL, group_id BLOB NOT NULL, state BLOB NOT NULL,
             secret BLOB, expires INTEGER NOT NULL, credential BLOB, admission INTEGER
         );
+        CREATE TABLE IF NOT EXISTS device_pin (
+            admission INTEGER PRIMARY KEY, identity BLOB NOT NULL, signing_key BLOB NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS live_channel (
+            admission INTEGER PRIMARY KEY, session BLOB NOT NULL, ended BLOB
+        );
         CREATE TABLE IF NOT EXISTS replies (
             admission INTEGER NOT NULL, offset INTEGER NOT NULL, sealed BLOB NOT NULL,
             PRIMARY KEY(admission, offset)
@@ -146,13 +152,20 @@ struct Registration {
     client_data: String,
 }
 
+struct Enrollment {
+    welcome: Vec<u8>,
+    credential: Vec<u8>,
+    identity: Vec<u8>,
+    signing_key: Vec<u8>,
+}
+
 fn enroll(
     host: &mut Endpoint,
     verifier: &auth::Verifier,
     key: &[u8],
     group: &[u8],
     payload: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>)> {
+) -> Result<Enrollment> {
     let (nonce, ciphertext) = payload
         .split_at_checked(12)
         .ok_or_else(|| anyhow!("truncated invitation"))?;
@@ -180,13 +193,15 @@ fn enroll(
         B64.decode(registration.attestation_object)?,
         B64.decode(registration.client_data)?,
     )?;
-    let welcome = host.invite_destination(
-        group,
-        &B64.decode(registration.identity)?,
-        &B64.decode(registration.device_key)?,
-        &package,
-    )?;
-    Ok((welcome, serde_json::to_vec(&credential)?))
+    let identity = B64.decode(registration.identity)?;
+    let signing_key = B64.decode(registration.device_key)?;
+    let welcome = host.invite_destination(group, &identity, &signing_key, &package)?;
+    Ok(Enrollment {
+        welcome,
+        credential: serde_json::to_vec(&credential)?,
+        identity,
+        signing_key,
+    })
 }
 
 fn sql_error(error: impl std::fmt::Display) -> rusqlite::Error {
@@ -200,7 +215,7 @@ pub(crate) fn receive(
     admission: u64,
     offset: u64,
     bytes: &[u8],
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Option<crate::channel::Packet>> {
     let row = tx
         .query_row(
             "SELECT state,secret,group_id,origin,expires,admission FROM pairing",
@@ -218,33 +233,50 @@ pub(crate) fn receive(
         )
         .optional()?;
     let Some((state, key, group, origin, expires, enrolled)) = row else {
-        return Ok(());
+        return Ok(None);
     };
     let mut host = Endpoint::restore(&state).map_err(sql_error)?;
     let reply = if let Some(payload) = bytes.strip_prefix(PREFIX) {
-        let Some(key) = key else { return Ok(()) };
+        let Some(key) = key else { return Ok(None) };
         if now().map_err(sql_error)? >= expires {
             tx.execute("UPDATE pairing SET secret=NULL", [])?;
-            return Ok(());
+            return Ok(None);
         }
         let verifier = auth::Verifier::new(&origin).map_err(sql_error)?;
-        let Ok((welcome, cred)) = enroll(&mut host, &verifier, &key, &group, payload) else {
-            return Ok(());
+        let Ok(enrollment) = enroll(&mut host, &verifier, &key, &group, payload) else {
+            return Ok(None);
         };
         tx.execute(
             "UPDATE pairing SET credential=?1,secret=NULL,admission=?2",
-            params![cred, admission],
+            params![enrollment.credential, admission],
         )?;
-        welcome
+        tx.execute(
+            "INSERT INTO device_pin VALUES(?1,?2,?3)",
+            params![admission, enrollment.identity, enrollment.signing_key],
+        )?;
+        enrollment.welcome
     } else {
         if enrolled != Some(admission) {
-            return Ok(());
+            return Ok(None);
         }
         let Ok(plaintext) = host.open_at(bytes, offset) else {
-            return Ok(());
+            return Ok(None);
         };
-        host.seal(&crate::echo::Echo.receive(plaintext))
-            .map_err(sql_error)?
+        if let Some(envelope) = plaintext.strip_prefix(crate::channel::PREFIX) {
+            let packet = crate::channel::decode(envelope);
+            let authenticated = match &packet {
+                Some(crate::channel::Packet::Open { key, identity, .. }) => {
+                    paired_sender(tx, admission, &host, key, identity)?
+                }
+                _ => true,
+            };
+            tx.execute(
+                "UPDATE pairing SET state=?1",
+                [host.snapshot().map_err(sql_error)?],
+            )?;
+            return Ok(packet.filter(|_| authenticated));
+        }
+        host.seal(&plaintext).map_err(sql_error)?
     };
     // Transfer the endpoint's exact queued bytes to the durable transport
     // queue in the same commit as the new ratchets, credential and offset.
@@ -257,7 +289,61 @@ pub(crate) fn receive(
         "INSERT INTO replies VALUES(?1,?2,?3)",
         params![admission, offset, reply],
     )?;
-    Ok(())
+    Ok(None)
+}
+
+// RELAY-5 forms exactly one two-member group. OpenMLS refuses our own
+// messages, so the only possible remote MLS signer is the enrolled leaf.
+fn paired_sender(
+    tx: &Transaction<'_>,
+    admission: u64,
+    host: &Endpoint,
+    key: &[u8],
+    identity: &[u8],
+) -> rusqlite::Result<bool> {
+    let matches: Option<bool> = tx
+        .query_row(
+            "SELECT identity=?2 AND signing_key=?3 FROM device_pin WHERE admission=?1",
+            params![admission, identity, key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(matches) = matches {
+        return Ok(matches);
+    }
+    // Older pairings retain the authenticated roster in the group snapshot,
+    // but no separate pin. Ask the endpoint to resolve the exact pair on a
+    // disposable copy. remove() checks both key and credential against the
+    // member tree and excludes the local leaf. Never save or post this commit.
+    let mut copy = Endpoint::restore(&host.snapshot().map_err(sql_error)?).map_err(sql_error)?;
+    if copy.remove(identity, key).is_err() {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO device_pin VALUES(?1,?2,?3)",
+        params![admission, identity, key],
+    )?;
+    Ok(true)
+}
+
+pub(crate) fn seal(
+    tx: &Transaction<'_>,
+    admission: u64,
+    plain: &[u8],
+) -> rusqlite::Result<Vec<u8>> {
+    let snapshot: Vec<u8> = tx.query_row(
+        "SELECT state FROM pairing WHERE admission=?1",
+        [admission],
+        |row| row.get(0),
+    )?;
+    let mut host = Endpoint::restore(&snapshot).map_err(sql_error)?;
+    let sealed = host.seal(plain).map_err(sql_error)?;
+    host.acknowledge(&sealed).map_err(sql_error)?;
+    tx.execute(
+        "UPDATE pairing SET state=?1",
+        [host.snapshot().map_err(sql_error)?],
+    )?;
+    Ok(sealed)
 }
 
 #[cfg(test)]

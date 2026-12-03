@@ -100,6 +100,17 @@ export class DeviceStore {
     return await navigator.locks.request(dbName + "/" + name + "/" + this.id, run);
   }
 
+  // A single outbox consumer owns the cursor and the corresponding MLS
+  // receive ratchet, including when another tab has opened the same device.
+  reader(): Promise<() => void> {
+    return new Promise((resolve, reject) => {
+      navigator.locks.request(dbName + "/reader/" + this.id, { ifAvailable: true }, lock => {
+        if (!lock) throw new Error("The device outbox already has a reader");
+        return new Promise<void>(release => resolve(release));
+      }).catch(reject);
+    });
+  }
+
   async run<T>(op: (endpoint: () => Client, state: DeviceState) => {
     result: T; save?: boolean; message?: StoredMessage;
   }) {

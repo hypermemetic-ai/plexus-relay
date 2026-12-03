@@ -4,6 +4,7 @@ import { Connection, PlexusFailure } from "./plexus-rt.ts";
 import { SimpleRelayClient } from "./simple-relay.plexus.ts";
 import type { Entry, ReadError } from "./outbox.plexus.ts";
 import { decode, encode, invitation, registration } from "./pairing.ts";
+import { isChannelPacket, openLocal } from "./channel.ts";
 import { DeviceStore, type StoredMessage } from "./storage.ts";
 
 export { Codec, Connection, socketChannel } from "./plexus-rt.ts";
@@ -61,7 +62,7 @@ export async function openDevice(connection: Connection, user: string, destinati
   await init();
   const key = (s: string) => s.replace(/[%\[\],=]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
   const child = `simple_relay.outbox[user=${key(user)},destination=${key(destination)}]`;
-  const uses = ["simple_relay.accept", "simple_relay.send", child + ".read", child + ".watch"];
+  const uses = ["simple_relay.accept", "simple_relay.send", "simple_relay.find", child + ".read", child + ".watch"];
   let relay!: SimpleRelayClient;
   const mounted = mountNative<SimpleRelayClient>({
     mount(_target, { bus }) {
@@ -195,7 +196,9 @@ export async function openDevice(connection: Connection, user: string, destinati
     if (first > after + 1n) throw new RelayGap(after, first);
   }
 
-  async function* follow(signal?: AbortSignal) {
+  type Opened = { bytes?: Uint8Array; offset: bigint } | { message: StoredMessage };
+
+  async function* messages(signal?: AbortSignal, channel = false) {
     const cursor = await store.run((_client, s) => {
       if (!s.joined) throw new Error("Device has not joined");
       return { result: BigInt(s.cursor) };
@@ -203,18 +206,33 @@ export async function openDevice(connection: Connection, user: string, destinati
     try {
       for await (const entry of watch(outbox.watch(cursor), signal)) {
         await gap(entry.offset);
-        const message = await store.run((endpoint, s) => {
+        const opened = await store.run<Opened | undefined>((endpoint, s) => {
           if (entry.offset <= BigInt(s.cursor)) return { result: undefined };
-          const opened = endpoint().open_at(entry.sealed, entry.offset);
+          const client = endpoint();
+          let opened: Uint8Array;
+          try { opened = client.open_at(entry.sealed, entry.offset); }
+          catch (err) {
+            if (!channel) throw err;
+            // A rejected MLS open leaves the ratchet intact. Consume the log
+            // position so reconnect cannot get stuck on a poisoned/replayed row.
+            s.cursor = entry.offset.toString();
+            return { result: { offset: entry.offset }, save: true };
+          }
+          s.cursor = entry.offset.toString();
+          if (isChannelPacket(opened)) {
+            return { result: { bytes: opened, offset: entry.offset }, save: true };
+          }
           let text;
           try { text = new TextDecoder("utf-8", { fatal: true }).decode(opened); }
-          finally { opened.fill(0); }
+          catch (err) {
+            if (!channel) throw err;
+            return { result: undefined, save: true };
+          } finally { opened.fill(0); }
           const message: StoredMessage = { direction: "outbox", offset: entry.offset.toString(), at: entry.at.toString(),
             sealed: encode(entry.sealed), text };
-          s.cursor = message.offset;
-          return { result: message, message, save: true };
+          return { result: { message }, message, save: true };
         });
-        if (message) yield record(user, destination, message);
+        if (opened) yield opened;
       }
     } catch (err) {
       if (err instanceof PlexusFailure && err.code === "gap") {
@@ -225,10 +243,64 @@ export async function openDevice(connection: Connection, user: string, destinati
     }
   }
 
+  async function* follow(signal?: AbortSignal) {
+    const release = await store.reader();
+    try {
+      for await (const row of messages(signal)) {
+        if ("message" in row) yield record(user, destination, row.message);
+      }
+    } finally { release(); }
+  }
+
+  // An uncertain RPC ends its channel. Persist the advanced sender ratchet
+  // before posting, without leaving an RPC frame for a later page to resend.
+  function post(bytes: Uint8Array) {
+    return store.lock("send", async () => {
+      await deliverPending();
+      const sealed = await store.run((endpoint, state) => {
+        if (!state.joined) throw new Error("Device has not joined");
+        const client = endpoint();
+        const sealed = client.seal_bytes(bytes);
+        client.acknowledge(sealed);
+        return { result: sealed, save: true };
+      });
+      return relay.send(destination, sealed);
+    });
+  }
+
+  const lifetime = new AbortController();
+  async function connect(signal?: AbortSignal) {
+    const until = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
+    const release = await store.reader();
+    try {
+      const { identity, key } = await store.run((endpoint, state) => {
+        if (!state.joined) throw new Error("Device has not joined");
+        return { result: { identity: decode(state.identity), key: endpoint().key() } };
+      });
+      return await openLocal({
+        post,
+        async *read(signal) {
+          try {
+            for await (const row of messages(signal, true)) {
+              if ("offset" in row) yield row;
+            }
+          } finally { release(); }
+        },
+        async connected() {
+          const page = await relay.find(user, destination, undefined, 1);
+          return page.items[0]?.connected === true;
+        },
+      }, identity, key, until);
+    } catch (err) {
+      release();
+      throw err;
+    }
+  }
+
   return {
-    pair, send, flush, follow,
+    pair, send, flush, follow, connect,
     resumePair: (signal?: AbortSignal) => store.lock("pair", () => resumePair(signal)),
     history: async () => (await store.history()).map(message => record(user, destination, message)),
-    destroy: () => mounted.destroy(),
+    destroy: () => { lifetime.abort(); mounted.destroy(); },
   };
 }

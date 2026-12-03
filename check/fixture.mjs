@@ -13,7 +13,7 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 const require = createRequire(new URL("../browser/package.json", import.meta.url));
-const {chromium} = require(process.env.PLAYWRIGHT_MODULE || "playwright-core");
+export const {chromium} = require(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const dist = resolve(import.meta.dirname, "../browser/dist");
 const bin = resolve(import.meta.dirname, "../target/debug");
 
@@ -90,15 +90,31 @@ export async function fixture(t) {
     return result.stdout.trim();
   }
 
-  async function local(name, runDaemon = true) {
+  const daemons = new Map();
+  const echoEvents = name => join(work, name, "echo-events");
+  async function startLocal(name, traceEcho = false) {
+    const path = join(work, name);
+    const child = await start(join(bin,"relay"), ["--data",path,"--key-file",join(path,"local.key"),
+      "--server-key",service.key,"--user",person,"--destination",name,"--url",service.door],
+      join(path,"daemon.log"), {env: traceEcho
+        ? {...process.env, RELAY_CHECK_ECHO_EVENTS:echoEvents(name)} : process.env});
+    daemons.set(name, child);
+  }
+  async function killLocal(name) {
+    const child = daemons.get(name);
+    const exited = once(child, "exit");
+    assert.ok(child.kill("SIGKILL"));
+    const [, signal] = await exited;
+    assert.equal(signal, "SIGKILL");
+    daemons.delete(name);
+  }
+  async function local(name, runDaemon = true, traceEcho = false) {
     const path = join(work, name);
     await mkdir(path);
     const seed = join(path, "local.key");
     await key(seed);
     const token = await rotate(name);
-    if (runDaemon) await start(join(bin,"relay"), ["--data",path,"--key-file",seed,
-      "--server-key",service.key,"--user",person,"--destination",name,"--url",service.door],
-      join(path,"daemon.log"));
+    if (runDaemon) await startLocal(name, traceEcho);
     return token;
   }
 
@@ -139,5 +155,6 @@ export async function fixture(t) {
     };
     return {page, context, cdp, authenticatorId, load, pair};
   }
-  return {dir, logPath, keyPath, person, local, rotate, device, stopService, localDb: name => join(work,name,"local.db")};
+  return {dir, logPath, keyPath, person, local, startLocal, killLocal, echoEvents, rotate, device,
+    stopService, localDb: name => join(work,name,"local.db")};
 }

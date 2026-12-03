@@ -129,7 +129,8 @@ fn observe(ch: Channel, file: Arc<Mutex<File>>, link: &'static str) -> Channel {
                     && let Some(body) = parts.get(2)
                 {
                     // Verbose service request log for the check, including the arguments on the wire.
-                    eprintln!("{link} {direction} open {body}");
+                    io::stderr()
+                        .write_all(format!("{link} {direction} open {body}\n").as_bytes())?;
                 }
                 json!({"link": link, "direction": direction, "frame": frame})
             }
@@ -137,7 +138,12 @@ fn observe(ch: Channel, file: Arc<Mutex<File>>, link: &'static str) -> Channel {
                 json!({"link": link, "direction": direction, "base64": STANDARD.encode(bytes)})
             }
         };
-        writeln!(file.lock().expect("frame journal"), "{event}")
+        // The live prototype reads this journal while the service is still
+        // appending. Serialize first so a reader sees a complete NDJSON line.
+        let line = format!("{event}\n");
+        file.lock()
+            .expect("frame journal")
+            .write_all(line.as_bytes())
     };
     let sent = record.clone();
     Channel {

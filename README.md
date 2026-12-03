@@ -1,6 +1,6 @@
 # simple-relay
 
-A standalone Plexus service keeps an inbox and an outbox of opaque bytes for each accepted destination. The machine and browser are members of an MLS group. The local relay serves `SimpleInbox` over a mutually pinned TLS connection, opens incoming private messages and returns a freshly sealed Echo reply. The application's public tree mounts the relay at `simple_relay`. Plexus names the generated interface `simple-relay`.
+A standalone Plexus service keeps an inbox and an outbox of opaque bytes for each accepted destination. The machine and browser are members of an MLS group. The local relay serves `SimpleInbox` over a mutually pinned TLS connection, opens incoming private messages and serves a second Plexus connection to its paired browser. The application's public tree mounts the relay at `simple_relay`. Plexus names the generated interface `simple-relay`.
 
 ## Try pairing and Echo
 
@@ -30,6 +30,51 @@ target/debug/relay --destination laptop --server-key "$service_pin" --user "$per
 The headless module exports `openDevice(connection, user, destination)`. Its `pair` method accepts the printed string, runs WebAuthn registration, and checks the Welcome's signer. `send(text)` seals a message. Iterate `follow(signal)` for opened replies and use `history()` after a reload. If a send acknowledgment is lost, `flush()` retries its saved ciphertext. After an interrupted pairing, `resumePair()` can recover a posted Welcome using the saved pins. A message record includes the ciphertext, opened text, user, destination, direction, offset, byte count and visible MLS header fields. The service supplies a timestamp for outbox entries. Inbox sends return only the offset, so their record carries `at: null`.
 
 The module builds its client from the mounted application's relay and outbox IR and scopes the generated client to the supplied connection through plexus-ui's `mountNative`. Browser storage uses non-extractable Web Crypto keys with a second wrapping key in OPFS. The MLS snapshot, cursor and encrypted opened text commit in the same strict IndexedDB transaction. Keep the full browser profile and the machine's private store under the owner's control.
+
+## Call the machine from the paired page
+
+After pairing, open a local session on the device. The browser build generates `EchoClient` from the local server's IR. The session checks the server's Plexus hello against that interface hash.
+
+```ts
+const session = await device.connect();
+try {
+  const reply = await session.echo.say("hello");
+  console.log(reply.text, reply.caller);
+  for await (const {index, text} of session.echo.count(100, "hello")) {
+    console.log(index, text);
+    if (index === 3) break; // iterator return sends Plexus cancel
+  }
+} finally {
+  await session.close();
+}
+```
+
+One reader owns this device's durable MLS outbox cursor at a time. A local session consumes both control and RPC entries. The original `send`, `follow` and `history` API remains available for the prototype's offline text exchange. Each valid legacy text reply encountered by the session is saved in history.
+
+### Frames, receipts and session lifetime
+
+The public service carries its existing opaque bytes. Each channel record is one MLS private application message. Its plaintext starts with the four bytes `ff 50 58 01`, followed by the one-byte operation below. Sizes in the table are bytes. The prefix starts with invalid UTF-8 to keep it distinct from the text API.
+
+| Op | Body | Meaning |
+| --- | --- | --- |
+| 1 | browser nonce (16), MLS signing key (32), device identity (1–255) | Request a channel. |
+| 2 | same nonce (16), fresh machine session ID (16) | Accept this request. |
+| 3 | session ID (16), final flag (0 or 1), payload | Carry a fragment of one Plexus frame. |
+| 4 | session ID (16) | The machine has ended this session. |
+| 5 | session ID (16) | The page requests closure. |
+| 6 | session ID (16), consumed offset (8, big-endian) | Acknowledge a fragment in the opposite log. |
+
+The local machine checks the MLS-authenticated request against the device identity and signing key from pairing. Existing pairings recover that pin from the MLS group roster. This repository enrolls one remote member per group. The native server runs with `serve_as` and a principal of `mls:` followed by the unpadded base64url device identity. The public service's TLS caller never supplies that principal. Supporting multiple devices in one group will require the endpoint to expose the authenticated sender of each application message.
+
+A complete Plexus frame up to 32 MiB crosses as consecutive fragments of at most 900 KiB each. A small frame takes one data entry. Only complete frames reach the Plexus runtime. An end-to-end receipt allows one unacknowledged data fragment per direction across all calls on the channel. Receipts travel while data waits, so a large transfer in one direction can still make progress in the other. The page commits its MLS state and outbox cursor before sending a receipt. This keeps a fast producer inside the 16 MiB retention budget while the page reads its stream. A reader absent past the service's age limit can still see a gap.
+
+Plexus owns method dispatch, ordering, credit and cancel. The page build selects a two-item receive window with a one-item top-up in its copy of the runtime. An iterator that stops polling exhausts that credit. Returning the iterator cancels the server's stream. The log receipts account for transport bytes, including fragments of a single item.
+
+Each handshake uses fresh random nonces and session IDs. Only the machine's current in-memory session accepts frame data. The local receive transaction commits the ciphertext, advanced MLS state and inbox offset **before** passing a frame to the server. A redelivered offset or replayed MLS ciphertext cannot dispatch it again. A door reconnect, inbox gap, explicit close or replacement ends the old session. The local database keeps the session ID so the restarted machine can post its end notification, retrying the identical ciphertext if the append answer was lost. A queued old handshake can only obtain a new session ID. Frames from the previous session cannot use it.
+
+If the machine disappears, an append or receipt fails, or the watch ends before the call's end frame, the page reports **local call outcome unknown**. An open may have been committed just before the machine died, and the method may already have run. Open a fresh session for new calls. The module does not automatically retry an invocation. The page checks destination connectivity every two seconds. It allows 15 seconds for the handshake or an inbox fragment receipt. These checks do not append heartbeat entries.
+
+On 2026-12-03, 25 sequential `echo.say` calls on a warm, paired headless Chromium session took **2,331.2 ms**, or **10.72 calls/s**. Median latency was **87.4 ms** and p95 was **112.1 ms**. The measurement includes the two durable logs, browser storage, MLS and the debug fixture's frame capture. The [channel check](check/README.md#sealed-plexus-channel) reproduces the measurement.
 
 ## Axon walkthrough
 
@@ -101,7 +146,7 @@ At connection, `position(admission)` selects the cursor for this lifetime of the
 
 If retention has advanced past the local cursor, the service persists the last missing range in `destinations` and `find` as `last-gap`. Offsets `after + 1` through `first - 1` have been lost. The local relay records the gap and advances to `first - 1` in one transaction, prints the loss to stderr, and resumes at `first`. Its gap history is available with `SELECT admission, missing_from, first FROM gaps ORDER BY admission, missing_from` in `local.db`.
 
-On the laptop, `--data DIR` holds `DIR/local.db`. The database is bound to the relay and local keys, person and destination. Each received entry, its offset, and the work owed by Echo are committed together. Echo posts pending entries in order on that admission's connection. If it loses the reply, repeating the post gets the original outbox offset. A forgotten and reaccepted destination starts a new log.
+On the laptop, `--data DIR` holds `DIR/local.db`. The database is bound to the relay and local keys, person and destination. For the prototype's text API, each received entry, its offset, and its sealed reply are committed together. The daemon posts pending text replies in order on that admission's connection. If it loses the reply, repeating the post gets the original outbox offset. A forgotten and reaccepted destination starts a new log.
 
 ## Storage and cursors
 

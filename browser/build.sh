@@ -12,14 +12,20 @@ mkdir -p build/pkg dist/pkg
 # Read both mounted interfaces through an ephemeral, in-memory service.
 PLEXUS_DATA= cargo run --locked --quiet --manifest-path ../Cargo.toml --example browser-ir -- "$PWD/build"
 cargo build --locked --manifest-path ../../plexus-gen/Cargo.toml
-for name in simple-relay outbox; do
+cargo run --locked --quiet --manifest-path ../local-relay/Cargo.toml --example echo-ir > build/echo.json
+for name in simple-relay outbox echo; do
   "$CARGO_TARGET_DIR/debug/plexus-gen" ts "build/$name.json" > "build/$name.plexus.ts"
 done
 cargo build --locked --target wasm32-unknown-unknown --release --manifest-path "$mls/browser/Cargo.toml"
 "$bindgen" --target web --out-dir build/pkg "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/plexus_mls_browser.wasm"
-cp "$runtime/plexus-rt.ts" build/
+# Credit counts complete items. On a durable log a single item may already be
+# many MiB. Use a two-item window in this page's copy of the pinned runtime.
+# Fail the build if the runtime's tuning point changes.
+credit='export const WINDOW = 256, TOP_UP = 128;'
+grep -Fqx "$credit" "$runtime/plexus-rt.ts"
+sed "s/^$credit$/export const WINDOW = 2, TOP_UP = 1;/" "$runtime/plexus-rt.ts" > build/plexus-rt.ts
 cp "$runtime/dist/plexus_proto_web.wasm" dist/
 cp "$host/engine/js/host.js" dist/
 cp build/pkg/* dist/pkg/
-cp relay.ts pairing.ts storage.ts host.d.ts build/
+cp relay.ts channel.ts pairing.ts storage.ts host.d.ts build/
 "${TSC:-./node_modules/.bin/tsc}" -p tsconfig.json

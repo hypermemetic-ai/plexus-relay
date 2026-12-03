@@ -99,10 +99,11 @@ function send(text) {
   });
 }
 
+const reading = new AbortController();
 async function follow() {
   for (;;) {
     try {
-      for await (const m of device.follow()) {
+      for await (const m of device.follow(reading.signal)) {
         if (isMark(m.text)) continue;
         const li = row(m); said.push(m.text);
         move(li, [{opacity:0,transform:"translateX(32px)"},{opacity:1,transform:"none"}], 380);
@@ -197,15 +198,17 @@ async function open() {
   }
   // A joined device with no messages follows at once; an unjoined one is told to pair.
   const it = device.follow(AbortSignal.timeout(400));
-  try { await it.next(); await talk(); }
-  catch (e) { if (/not joined/.test(e.message)) await view("pair", "Pair this browser."); else await talk(); }
+  try { await it.next(); }
+  catch (e) { if (/not joined/.test(e.message)) { await view("pair", "Pair this browser."); return; } }
+  finally { await it.return(); }
+  await talk();
 }
 function claim(steal) {
   return navigator.locks.request("relay-tab", steal ? {steal:true} : {ifAvailable:true}, async lock => {
     if (!lock) { await view("elsewhere", "Open elsewhere."); return; }
     await open(); await new Promise(() => {});
   }).catch(e => {
-    if (e.name === "AbortError") { location.hash = ""; view("elsewhere", "Open elsewhere."); $("elsewhere").hidden = false; }
+    if (e.name === "AbortError") { reading.abort(); location.hash = ""; view("elsewhere", "Open elsewhere."); $("elsewhere").hidden = false; }
     else { $("title").textContent = "Could not open."; console.error(e); }
   });
 }

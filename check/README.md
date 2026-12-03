@@ -43,6 +43,20 @@ From `simple-relay/` with Node 24.20.0, Playwright 1.62.1 and headless Chromium 
 
 The non-member tried 204 stored entries, comprising one encrypted registration, one Welcome and 202 MLS private messages. It opened zero. The checker found zero of the twenty marks or the pairing secret in the service evidence. The deliberate clear mark was present in the database, log and frames. After stopping the service, the checker searched all 1,148 captured Plexus frames. On the browser connection the service received 217 and sent 311. On the door connection it received 310 and sent 310. Handshake timing and idle position calls can change the frame counts on another run.
 
+## Sealed Plexus channel
+
+The channel check uses the debug service, the `relay` executable, and a paired headless Chromium page. After building with `./check/run.sh`, run it separately with `node --test check/channel.test.mjs`. On 2026-12-03 all seven channel tests passed alongside the 14 existing checks, the two-tab prototype check and both generated-client contract checks.
+
+| Scenario | Observation |
+| --- | --- |
+| Call and stream | Four ordered count items matched four distinct encrypted outbox entries by offset and ciphertext. Neither the inner method names, interface hash, caller identity nor marked text appeared in the service database, log or captured frames. The deliberate clear control appeared in all three. |
+| Stalled reader and cancel | After the page took one item, at most three had been produced. The local event log and outbox then stopped growing. Returning the iterator dropped the native stream and another call succeeded. |
+| Machine restart | The fixture used SIGKILL with a count stream open, then posted a call while the machine was off. Both calls ended unknown. The native event log showed one stream invocation and no invocation of the queued call. |
+| Retention | The page held an outbox fragment, checked that writes stopped, and then read all 18 ordered items of over 1 MiB each. Earlier entries were actually evicted and the retained log stayed within 16 MiB. |
+| Other input and replay | Clear input and an old MLS entry placed at fresh inbox offsets opened no call. A replay in the outbox ended the interrupted call unknown and a fresh channel continued past its offset. |
+
+The benchmark runs one warm-up and 25 sequential short `echo.say` calls in Chromium 151.0.7922.34 over loopback. It measures from the generated client invocation through the decoded reply, with actual durable commits, verbose service capture and debug-only local invocation tracing enabled. This run measured **87.4 ms median**, **112.1 ms p95**, and **10.72 calls/s** over **2,331.2 ms**. Pairing and channel setup precede the timed interval.
+
 ## Native build and regression checks
 
 All commands below ran from `simple-relay/` on 2026-12-03.

@@ -1,4 +1,4 @@
-//! A machine's local relay. Its peer serves SimpleInbox. Echo processes the opened messages locally.
+//! A machine serves SimpleInbox to the relay and Echo to its paired device.
 #[cfg(test)]
 extern crate self as local_relay;
 pub mod pairing;
@@ -15,7 +15,7 @@ use plexus::tls::{Dial, Identity};
 use plexus::{Bytes, Caller, PeerInterface, Server};
 use simple_relay::door::{RPC_TIMEOUT, door_interface, relay_door::RelayDoor};
 use simple_relay::simple_inbox::{self, InboxError, LocalInbox, SimpleInbox};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
 
 use store::Store;
@@ -58,9 +58,10 @@ impl LocalRelay {
         })
     }
 
-    /// Serve one mutually authenticated peer session, and drain its durable Echo queue.
+    /// Serve the door session and carry local calls while it stays connected.
     pub async fn session(&self, url: &str) -> io::Result<()> {
         let (active, changes) = watch::channel(None);
+        let (delivered, packets) = mpsc::unbounded_channel();
         let shake = async {
             let (channel, key) = self.dial.connect(url).await?;
             let mut inbox = Server::new();
@@ -70,6 +71,7 @@ impl LocalRelay {
                     Receiver {
                         store: self.store.clone(),
                         active,
+                        delivered,
                     },
                 ),
                 &mut inbox,
@@ -87,7 +89,8 @@ impl LocalRelay {
         let (conn, peer) = timeout(HANDSHAKE, shake).await??;
         tokio::select! {
             result = peer => result,
-            result = self.post_pending(changes, RelayDoor::client(conn)) => result,
+            result = self.post_pending(changes, RelayDoor::client(conn.clone())) => result,
+            result = channel::serve(&self.store, packets, RelayDoor::client(conn)) => result,
         }
     }
 
@@ -137,6 +140,7 @@ impl LocalRelay {
 struct Receiver {
     store: Arc<Store>,
     active: watch::Sender<Option<u64>>,
+    delivered: mpsc::UnboundedSender<channel::Delivery>,
 }
 
 impl Receiver {
@@ -157,6 +161,9 @@ impl LocalInbox for Receiver {
         }
         let offset = self.store.position(admission).map_err(storage_error)?;
         if self.active.borrow().is_none() {
+            self.delivered
+                .send(channel::Delivery::Reset(admission))
+                .map_err(|_| InboxError::CouldNotKeep)?;
             self.active.send_replace(Some(admission));
         }
         Ok(offset)
@@ -165,38 +172,38 @@ impl LocalInbox for Receiver {
     fn keep(&self, offset: u64, sealed: Bytes) -> LocalBoxFuture<'_, Result<u64, InboxError>> {
         Box::pin(async move {
             let admission = self.admission()?;
-            let kept = self
+            let packet = self
                 .store
-                .keep(admission, offset, &sealed)
+                .receive(admission, offset, &sealed)
                 .map_err(storage_error)?
                 .ok_or(InboxError::UnexpectedOffset)?;
             self.active.send_replace(Some(admission));
-            Ok(kept)
+            if let Some(packet) = packet {
+                self.delivered
+                    .send(channel::Delivery::Kept(offset, packet))
+                    .map_err(|_| InboxError::CouldNotKeep)?;
+            }
+            Ok(offset)
         })
     }
 
     fn gap(&self, first: u64) -> Result<u64, InboxError> {
-        self.store
-            .gap(self.admission()?, first)
+        let admission = self.admission()?;
+        let offset = self
+            .store
+            .gap(admission, first)
             .map_err(storage_error)?
-            .ok_or(InboxError::UnexpectedOffset)
+            .ok_or(InboxError::UnexpectedOffset)?;
+        self.delivered
+            .send(channel::Delivery::Reset(admission))
+            .map_err(|_| InboxError::CouldNotKeep)?;
+        Ok(offset)
     }
 }
 
-// This activation sees only authenticated application bytes. Invoke its pure
-// handler in the receive transaction so a crash cannot separate the two ratchets.
-#[plexus::activation]
-mod echo {
-    use plexus::Bytes;
-
-    pub struct Echo;
-
-    impl Echo {
-        pub fn receive(&self, message: Bytes) -> Bytes {
-            message
-        }
-    }
-}
+mod echo_activation;
+pub use echo_activation::{echo, echo_server};
+mod channel;
 
 #[cfg(test)]
 mod tests {

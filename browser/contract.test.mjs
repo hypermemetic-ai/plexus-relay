@@ -13,8 +13,8 @@ for (const variant of ["renamed method", "changed parameter type"]) {
   test(variant + " fails at the generated send call", t => {
     const dir = mkdtempSync(join(root, "build/contract-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
-    for (const name of ["relay.ts", "pairing.ts", "storage.ts", "host.d.ts"]) cpSync(join(root, name), join(dir, name));
-    for (const name of ["simple-relay.plexus.ts", "outbox.plexus.ts", "plexus-rt.ts", "pkg/plexus_mls_browser.d.ts"]) {
+    for (const name of ["relay.ts", "channel.ts", "pairing.ts", "storage.ts", "host.d.ts"]) cpSync(join(root, name), join(dir, name));
+    for (const name of ["simple-relay.plexus.ts", "outbox.plexus.ts", "echo.plexus.ts", "plexus-rt.ts", "pkg/plexus_mls_browser.d.ts"]) {
       cpSync(join(root, "build", name), join(dir, name));
     }
     const config = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
