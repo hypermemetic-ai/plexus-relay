@@ -1,12 +1,18 @@
-//! A machine's local relay. Its peer serves SimpleInbox; Echo is mounted privately.
+//! A machine's local relay. Its peer serves SimpleInbox. Echo processes the opened messages locally.
+#[cfg(test)]
+extern crate self as local_relay;
+pub mod pairing;
 mod store;
+#[cfg(test)]
+#[path = "../tests/support/paired.rs"]
+mod test_group;
 
 use std::{io, path::Path, sync::Arc, time::Duration};
 
 use futures::future::LocalBoxFuture;
 use plexus::peer::{self, Side};
 use plexus::tls::{Dial, Identity};
-use plexus::{Bytes, Caller, Connection, PeerInterface, Server};
+use plexus::{Bytes, Caller, PeerInterface, Server};
 use simple_relay::door::{RPC_TIMEOUT, door_interface, relay_door::RelayDoor};
 use simple_relay::simple_inbox::{self, InboxError, LocalInbox, SimpleInbox};
 use tokio::sync::watch;
@@ -79,29 +85,16 @@ impl LocalRelay {
             .await
         };
         let (conn, peer) = timeout(HANDSHAKE, shake).await??;
-        // Only the local dispatcher gets this channel to Echo. The TLS service
-        // offers exactly SimpleInbox, and the public relay has no route to Echo.
-        let mut mounted = Server::new();
-        echo::serve(
-            echo::Echo::new(RelayDoor::client(conn)),
-            &mut mounted,
-            echo::Echo::NAMESPACE,
-        );
-        let (near, far) = plexus::pair();
-        let (conn, calls) = Connection::new(near, Some(echo::Echo::HASH));
-        let echo = echo::Echo::client(conn);
         tokio::select! {
             result = peer => result,
-            result = Arc::new(mounted).serve(far) => result,
-            result = calls => result,
-            result = self.post_pending(changes, echo) => result,
+            result = self.post_pending(changes, RelayDoor::client(conn)) => result,
         }
     }
 
     async fn post_pending(
         &self,
         mut changes: watch::Receiver<Option<u64>>,
-        echo: <echo::Echo as PeerInterface>::Client,
+        door: <RelayDoor as PeerInterface>::Client,
     ) -> io::Result<()> {
         loop {
             let admission = *changes.borrow_and_update();
@@ -109,7 +102,7 @@ impl LocalRelay {
                 && let Some((offset, sealed)) =
                     self.store.pending(admission).map_err(io::Error::other)?
             {
-                timeout(RPC_TIMEOUT, echo.receive(sealed))
+                timeout(RPC_TIMEOUT, door.post(sealed))
                     .await?
                     .map_err(io::Error::other)?;
                 self.store
@@ -190,29 +183,17 @@ impl LocalInbox for Receiver {
     }
 }
 
+// This activation sees only authenticated application bytes. Invoke its pure
+// handler in the receive transaction so a crash cannot separate the two ratchets.
 #[plexus::activation]
 mod echo {
-    use super::RelayDoor;
-    use plexus::{Bytes, PeerInterface};
+    use plexus::Bytes;
 
-    pub struct Echo {
-        door: <RelayDoor as PeerInterface>::Client,
-    }
-
-    pub enum EchoError {
-        PostFailed,
-    }
+    pub struct Echo;
 
     impl Echo {
-        pub fn new(door: <RelayDoor as PeerInterface>::Client) -> Self {
-            Self { door }
-        }
-
-        pub async fn receive(&self, sealed: Bytes) -> Result<u64, EchoError> {
-            self.door
-                .post(sealed)
-                .await
-                .map_err(|_| EchoError::PostFailed)
+        pub fn receive(&self, message: Bytes) -> Bytes {
+            message
         }
     }
 }
@@ -249,6 +230,14 @@ mod tests {
             let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("wss://{}/", tcp.local_addr().unwrap());
 
+            let mut group = crate::test_group::Paired::new(
+                dir.path(),
+                "laptop",
+                machine.principal(),
+                id as u64,
+            );
+            let message = group.seal(&[0xff, 0]);
+            let mut first_post = None;
             for lose_answer in [true, false] {
                 let (posted, mut received) = tokio::sync::mpsc::channel(1);
                 let store = relay.clone();
@@ -286,16 +275,23 @@ mod tests {
                 let position = inbox.position(id as u64).await.unwrap();
                 if lose_answer {
                     assert_eq!(position, 0);
-                    assert_eq!(inbox.deliver(1, vec![0xff, 0]).await.unwrap(), 1);
+                    assert_eq!(inbox.deliver(1, message.clone()).await.unwrap(), 1);
                 } else {
                     assert_eq!(position, 1);
                 }
-                assert_eq!(received.recv().await.unwrap(), (1, vec![0xff, 0]));
+                let (out_offset, posted) = received.recv().await.unwrap();
+                assert_eq!(out_offset, 1);
+                if let Some(first) = &first_post {
+                    assert_eq!(&posted, first);
+                } else {
+                    first_post = Some(posted.clone());
+                }
+                assert_eq!(
+                    group.read(false, vec![(1, posted.clone())]),
+                    [(1, vec![0xff, 0])]
+                );
                 if lose_answer {
-                    assert_eq!(
-                        local_store.pending(id as u64).unwrap(),
-                        Some((1, vec![0xff, 0]))
-                    );
+                    assert_eq!(local_store.pending(id as u64).unwrap(), Some((1, posted)));
                 } else {
                     while local_store.pending(id as u64).unwrap().is_some() {
                         tokio::task::yield_now().await;
@@ -308,7 +304,7 @@ mod tests {
             let (echoes, _) = relay.read(id, Direction::Outbox, 0, 2).unwrap();
             assert_eq!(echoes.len(), 1);
             assert_eq!(echoes[0].offset, 1);
-            assert_eq!(echoes[0].sealed, [0xff, 0]);
+            assert_eq!(Some(&echoes[0].sealed), first_post.as_ref());
             relay.forget(user, "laptop").unwrap();
         })
         .await

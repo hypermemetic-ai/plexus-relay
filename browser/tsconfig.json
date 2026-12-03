@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "rewriteRelativeImportExtensions": true,
+    "strict": true,
+    "noEmitOnError": true,
+    "lib": ["ES2023", "ESNext.Disposable", "DOM"],
+    "types": [],
+    "rootDir": "build",
+    "outDir": "dist"
+  },
+  "files": ["build/relay.ts"]
+}

@@ -1,6 +1,35 @@
 # simple-relay
 
-A standalone Plexus service that keeps two ordered logs of opaque bytes per accepted destination. `send` appends to the inbox, toward the destination. The person's `outbox[user=…,destination=…]` child reads the other direction. It can replay and follow entries while the destination is offline. The `local-relay` program dials a separate pinned TLS listener, serves `SimpleInbox` on that connection, and posts each received message back through its private Echo activation. The standalone service mounts the relay at `simple_relay` in the application tree. Plexus names the generated relay interface `simple-relay`.
+A standalone Plexus service keeps an inbox and an outbox of opaque bytes for each accepted destination. The machine and browser are members of an MLS group. The local relay serves `SimpleInbox` over a mutually pinned TLS connection, opens incoming private messages and returns a freshly sealed Echo reply. The application's public tree mounts the relay at `simple_relay`. Plexus names the generated interface `simple-relay`.
+
+## Try pairing and Echo
+
+From this checkout run the owner check. It builds both programs and the generated browser client and exercises them in headless Chromium with a virtual authenticator. The bare localhost document is the test fixture. The test sign-in is confined to a debug example.
+
+```sh
+./check/run.sh
+```
+
+See [the verification record and prerequisites](check/README.md) for the commands, evidence and scope of the check.
+
+For a local device, build and issue its first invitation on the machine. Choose the localhost origin that will host the browser module. Omitting `--origin` selects `http://localhost:43117`.
+
+```sh
+cargo build --locked --target-dir target --workspace
+target/debug/relay pair --name laptop --origin http://localhost:43117
+```
+
+Paste the printed string directly into the enrolling client. The string expires after five minutes. Before enrollment, running the command again rotates the secret. The token carries the public TLS principal, MLS signing key and fingerprint, destination group, origin and one-time secret. By default the local relay keeps a private directory per destination under `~/.local/share/simple-relay`. Both commands accept the same `--data DIR` and `--key-file FILE` overrides.
+
+Start the daemon using the service's public TLS pin, the signed-in person's principal, and the service's private door address. These three parameters are provisioned separately from the invitation.
+
+```sh
+target/debug/relay --destination laptop --server-key "$service_pin" --user "$person" --url "$door"
+```
+
+The headless module exports `openDevice(connection, user, destination)`. Its `pair` method accepts the printed string, runs WebAuthn registration, and checks the Welcome's signer. `send(text)` seals a message. Iterate `follow(signal)` for opened replies and use `history()` after a reload. If a send acknowledgment is lost, `flush()` retries its saved ciphertext. After an interrupted pairing, `resumePair()` can recover a posted Welcome using the saved pins. A message record includes the ciphertext, opened text, user, destination, direction, offset, byte count and visible MLS header fields. The service supplies a timestamp for outbox entries. Inbox sends return only the offset, so their record carries `at: null`.
+
+The module builds its client from the mounted application's relay and outbox IR and scopes the generated client to the supplied connection through plexus-ui's `mountNative`. Browser storage uses non-extractable Web Crypto keys with a second wrapping key in OPFS. The MLS snapshot, cursor and encrypted opened text commit in the same strict IndexedDB transaction. Keep the full browser profile and the machine's private store under the owner's control.
 
 ## Axon walkthrough
 
@@ -40,7 +69,7 @@ relay() {
 }
 ```
 
-Accept the laptop while it is off. Send three distinct files and retry the first. Axon should print offsets `1`, `2`, `3`, then `1`. The destination lists as disconnected.
+To inspect the store independently, accept a disposable offline destination. Send three distinct files and retry the first. Axon should print offsets `1`, `2`, `3`, then `1`. The destination lists as disconnected.
 
 ```sh
 relay accept --name laptop --key "$(cat "$demo/laptop.pub")"
@@ -52,31 +81,11 @@ done
 relay send --destination laptop --sealed "@$demo/message-1.bin"
 ```
 
-Start the laptop with its own key and store, the relay's public pin, and the person and name it expects. Watch its outbox from offset zero. Echo posts the same three payloads in order. Press Ctrl-C after the third entry.
+The files in this store-only example are arbitrary opaque bytes. To inspect an enrolled destination's sealed replies through the same service interface, use its outbox and read from offset zero. Axon answers with the stored offsets, timestamps and base64 ciphertext.
 
 ```sh
-target/debug/local-relay --data "$demo/laptop-data" --key-file "$demo/laptop.key" \
-  --server-key "$(cat "$demo/relay.pub")" --user "$person" --destination laptop \
-  --url "$door" > "$demo/laptop.log" 2>&1 &
-local_pid=$!
 outbox="outbox[user=$person,destination=laptop]"
-relay "$outbox" watch --after 0
-```
-
-Read those entries again after stopping the laptop. This verifies each offset and decodes the bytes Axon read for comparison with the files originally sent.
-
-```sh
-kill "$local_pid"
-wait "$local_pid" || [ "$?" -eq 143 ]
-relay "$outbox" read --after 0 --limit 10 > "$demo/read.json"
-python3 - "$demo" <<'CHECK'
-import base64, json, pathlib, sys
-demo = pathlib.Path(sys.argv[1])
-rows = json.loads((demo / "read.json").read_text())["items"]
-assert [row["offset"] for row in rows] == [1, 2, 3]
-for row in rows:
-    assert base64.b64decode(row["sealed"]) == (demo / f"message-{row['offset']}.bin").read_bytes()
-CHECK
+relay "$outbox" read --after 0 --limit 10
 relay forget --name laptop
 kill "$relay_pid"
 wait "$relay_pid" || [ "$?" -eq 143 ]

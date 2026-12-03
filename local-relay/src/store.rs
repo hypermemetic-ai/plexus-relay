@@ -1,8 +1,50 @@
 //! The receive cursor and Echo's pending writes survive either process restarting.
+use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, params};
+use std::fs::{DirBuilder, OpenOptions};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, Result, params};
+pub(crate) fn open_db(dir: &Path) -> std::io::Result<Connection> {
+    let mut dirs = DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    dirs.mode(0o700);
+    dirs.create(dir)?;
+    let file = dir.join("local.db");
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let db_file = options.open(&file)?;
+    // RELAY-3 files may have been created with a permissive umask.
+    #[cfg(unix)]
+    db_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    drop(db_file);
+    let db = Connection::open(file).map_err(std::io::Error::other)?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")
+        .map_err(std::io::Error::other)?;
+    db.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS identity (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            relay TEXT NOT NULL, key TEXT NOT NULL, user TEXT NOT NULL, destination TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cursors (admission INTEGER PRIMARY KEY, offset INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS entries (
+            admission INTEGER NOT NULL, offset INTEGER NOT NULL, sealed BLOB NOT NULL,
+            PRIMARY KEY(admission, offset)
+        );
+        CREATE TABLE IF NOT EXISTS gaps (
+            admission INTEGER NOT NULL, missing_from INTEGER NOT NULL, first INTEGER NOT NULL,
+            PRIMARY KEY(admission, missing_from)
+        );",
+    )
+    .map_err(std::io::Error::other)?;
+    crate::pairing::schema(&db).map_err(std::io::Error::other)?;
+    Ok(db)
+}
 
 pub(crate) struct Store(Mutex<Connection>);
 
@@ -14,50 +56,32 @@ impl Store {
         user: &str,
         destination: &str,
     ) -> std::io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
-        let db = Connection::open(dir.join("local.db")).map_err(std::io::Error::other)?;
-        let matches =
-            Self::initialize(&db, relay, key, user, destination).map_err(std::io::Error::other)?;
+        let mut db = open_db(dir)?;
+        let tx = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(std::io::Error::other)?;
+        tx.execute(
+            "INSERT INTO identity VALUES(1, ?1, ?2, ?3, ?4) ON CONFLICT(singleton) DO NOTHING",
+            params![relay, key, user, destination],
+        )
+        .map_err(std::io::Error::other)?;
+        let matches = tx
+            .query_row(
+                "SELECT relay=?1 AND key=?2 AND user=?3 AND destination=?4
+             AND NOT EXISTS(SELECT 1 FROM pairing WHERE key!=?2 OR name!=?4)
+             FROM identity WHERE singleton=1",
+                params![relay, key, user, destination],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(std::io::Error::other)?;
         if !matches {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "local.db belongs to another relay, key, person or destination",
             ));
         }
+        tx.commit().map_err(std::io::Error::other)?;
         Ok(Self(Mutex::new(db)))
-    }
-
-    fn initialize(
-        db: &Connection,
-        relay: &str,
-        key: &str,
-        user: &str,
-        destination: &str,
-    ) -> Result<bool> {
-        db.execute_batch("
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS identity (
-                singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-                relay TEXT NOT NULL, key TEXT NOT NULL, user TEXT NOT NULL, destination TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS cursors (admission INTEGER PRIMARY KEY, offset INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS entries (
-                admission INTEGER NOT NULL, offset INTEGER NOT NULL, sealed BLOB NOT NULL,
-                echoed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(admission, offset)
-            );
-            CREATE INDEX IF NOT EXISTS pending ON entries(admission, offset) WHERE echoed=0;
-            CREATE TABLE IF NOT EXISTS gaps (
-                admission INTEGER NOT NULL, missing_from INTEGER NOT NULL, first INTEGER NOT NULL,
-                PRIMARY KEY(admission, missing_from)
-            );")?;
-        db.execute(
-            "INSERT INTO identity VALUES(1, ?1, ?2, ?3, ?4) ON CONFLICT(singleton) DO NOTHING",
-            params![relay, key, user, destination],
-        )?;
-        db.query_row(
-            "SELECT relay=?1 AND key=?2 AND user=?3 AND destination=?4 FROM identity WHERE singleton=1",
-            params![relay, key, user, destination], |row| row.get(0))
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -70,7 +94,7 @@ impl Store {
 
     pub fn keep(&self, admission: u64, offset: u64, sealed: &[u8]) -> Result<Option<u64>> {
         let mut db = self.db();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let position = cursor(&tx, admission)?;
         if offset <= position {
             let same = tx
@@ -85,7 +109,7 @@ impl Store {
         if position.checked_add(1) != Some(offset) {
             return Ok(None);
         }
-        // The presence of this row is both the received entry and the work Echo owes.
+        crate::pairing::receive(&tx, admission, offset, sealed)?;
         tx.execute(
             "INSERT INTO entries(admission,offset,sealed) VALUES(?1,?2,?3)",
             params![admission, offset, sealed],
@@ -101,7 +125,7 @@ impl Store {
         }
         let last_lost = first - 1;
         let mut db = self.db();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let position = cursor(&tx, admission)?;
         if last_lost < position {
             return Ok(None);
@@ -122,14 +146,18 @@ impl Store {
     }
 
     pub fn pending(&self, admission: u64) -> Result<Option<(u64, Vec<u8>)>> {
-        self.db().query_row(
-            "SELECT offset,sealed FROM entries WHERE admission=?1 AND echoed=0 ORDER BY offset LIMIT 1",
-            [admission], |row| Ok((row.get(0)?, row.get(1)?))).optional()
+        self.db()
+            .query_row(
+                "SELECT offset,sealed FROM replies WHERE admission=?1 ORDER BY offset LIMIT 1",
+                [admission],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
     }
 
     pub fn echoed(&self, admission: u64, offset: u64) -> Result<()> {
         self.db().execute(
-            "UPDATE entries SET echoed=1 WHERE admission=?1 AND offset=?2",
+            "DELETE FROM replies WHERE admission=?1 AND offset=?2",
             [admission, offset],
         )?;
         Ok(())
@@ -162,13 +190,16 @@ mod tests {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
         let open = || Store::open(dir.path(), "relay", "me", "alice", "work").unwrap();
         let db = open();
+        let mut group = crate::test_group::Paired::new(dir.path(), "work", "me", 1);
+        let one = group.seal(b"one");
+        let four = group.seal(b"four");
         assert_eq!(db.keep(1, 2, b"out of order").unwrap(), None);
-        assert_eq!(db.keep(1, 1, b"one").unwrap(), Some(1));
-        assert_eq!(db.keep(1, 1, b"one").unwrap(), Some(1));
+        assert_eq!(db.keep(1, 1, &one).unwrap(), Some(1));
+        assert_eq!(db.keep(1, 1, &one).unwrap(), Some(1));
         assert_eq!(db.keep(1, 1, b"other").unwrap(), None);
         assert_eq!(db.gap(1, 4).unwrap(), Some(3));
         assert_eq!(db.gap(1, 4).unwrap(), Some(3));
-        assert_eq!(db.keep(1, 4, b"four").unwrap(), Some(4));
+        assert_eq!(db.keep(1, 4, &four).unwrap(), Some(4));
         drop(db);
 
         assert!(Store::open(dir.path(), "relay", "me", "bob", "work").is_err());
@@ -176,9 +207,15 @@ mod tests {
         assert_eq!(db.position(1).unwrap(), 4);
         assert_eq!(db.position(2).unwrap(), 0);
         assert_eq!(db.pending(2).unwrap(), None);
-        assert_eq!(db.pending(1).unwrap(), Some((1, b"one".to_vec())));
+        assert_eq!(
+            group.read(false, db.pending(1).unwrap().into_iter().collect()),
+            [(1, b"one".to_vec())]
+        );
         db.echoed(1, 1).unwrap();
-        assert_eq!(db.pending(1).unwrap(), Some((4, b"four".to_vec())));
+        assert_eq!(
+            group.read(false, db.pending(1).unwrap().into_iter().collect()),
+            [(4, b"four".to_vec())]
+        );
         let lost: (u64, u64) = db
             .db()
             .query_row(

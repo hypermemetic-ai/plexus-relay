@@ -1,0 +1,13 @@
+{
+  "name": "simple-relay-browser",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bash build.sh",
+    "test:contract": "node --test contract.test.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.62.1",
+    "typescript": "5.9.3"
+  }
+}

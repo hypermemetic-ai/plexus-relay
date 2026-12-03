@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build --locked --target-dir target --workspace
+cargo build --locked --target-dir target --example check-service
+npm --prefix browser ci --cache "$PWD/target/npm-cache" --no-audit --no-fund
+npm --prefix browser run build
+npm --prefix browser run test:contract
+node --test check/evidence.test.mjs check/nonmember.test.mjs check/relay.test.mjs browser/pair-recovery.test.mjs

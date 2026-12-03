@@ -1,0 +1,234 @@
+import init, { Client } from "./pkg/plexus_mls_browser.js";
+import { mountNative } from "./host.js";
+import { Connection, PlexusFailure } from "./plexus-rt.ts";
+import { SimpleRelayClient } from "./simple-relay.plexus.ts";
+import type { Entry, ReadError } from "./outbox.plexus.ts";
+import { decode, encode, invitation, registration } from "./pairing.ts";
+import { DeviceStore, type StoredMessage } from "./storage.ts";
+
+export { Codec, Connection, socketChannel } from "./plexus-rt.ts";
+
+const utf8 = new TextEncoder();
+
+export class RelayGap extends Error {
+  constructor(readonly after: bigint, readonly first: bigint) {
+    super(`Outbox offsets ${after + 1n} through ${first - 1n} expired`);
+  }
+}
+
+function record(user: string, destination: string, saved: StoredMessage) {
+  const sealed = decode(saved.sealed);
+  // Group IDs issued by relay pair are 32 bytes. This is the MLS 1.0 TLS
+  // PrivateMessage header, visible to the service without opening the payload.
+  if (sealed.length < 46 || sealed[0] !== 0 || sealed[1] !== 1 ||
+      sealed[2] !== 0 || sealed[3] !== 2 || sealed[4] !== 32) throw new Error("Invalid MLS private message");
+  return {
+    user, destination, direction: saved.direction, offset: BigInt(saved.offset),
+    at: saved.at === null ? null : BigInt(saved.at), sealed, text: saved.text,
+    size: sealed.length, group: sealed.slice(5, 37), epoch: new DataView(sealed.buffer).getBigUint64(37),
+    contentType: sealed[45],
+  };
+}
+
+async function* watch(entries: AsyncIterable<Entry>, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const source = entries[Symbol.asyncIterator]();
+  const stop = () => { void source.return?.(); };
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    for (;;) {
+      const item = await source.next();
+      signal?.throwIfAborted();
+      if (item.done) return;
+      yield item.value;
+    }
+  } finally {
+    signal?.removeEventListener("abort", stop);
+    await source.return?.();
+  }
+}
+
+function head(client: Client) {
+  const message = client.next_outgoing();
+  if (!message) return;
+  try { return message.bytes; }
+  finally { message.free(); }
+}
+
+// The embedding page supplies its already authenticated connection. The only
+// test sign-in lives in the service fixture. Mounting renders no elements.
+export async function openDevice(connection: Connection, user: string, destination: string) {
+  await init();
+  const key = (s: string) => s.replace(/[%\[\],=]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  const child = `simple_relay.outbox[user=${key(user)},destination=${key(destination)}]`;
+  const uses = ["simple_relay.accept", "simple_relay.send", child + ".read", child + ".watch"];
+  let relay!: SimpleRelayClient;
+  const mounted = mountNative<SimpleRelayClient>({
+    mount(_target, { bus }) {
+      relay = bus.services.relay;
+      return { destroy() {} };
+    },
+  }, null, {
+    connection, entry: { uses }, allow: uses,
+    // This version of plexus-gen types its stub constructor as a full
+    // Connection. Its generated methods use the scoped call/stream pair.
+    services: { relay: conn => new SimpleRelayClient(conn as Connection, "simple_relay") },
+  });
+  const outbox = relay.outbox({ user, destination });
+  const store = new DeviceStore(user, destination);
+
+  async function join(entry: Entry) {
+    await store.run((endpoint, s) => {
+      if (!s.group || !s.mlsKey || !s.request) throw new Error("No pending pairing");
+      endpoint().join_destination(decode(s.group), utf8.encode("relay"), decode(s.mlsKey), entry.sealed);
+      s.joined = true;
+      s.cursor = entry.offset.toString();
+      delete s.request;
+      delete s.requestId;
+      delete s.expires;
+      return { result: undefined, save: true };
+    });
+  }
+
+  async function resumePair(signal?: AbortSignal) {
+    const state = await store.run((_client, s) => ({ result: {
+      request: s.request, cursor: BigInt(s.cursor), expires: s.expires,
+    } }));
+    if (!state.request || !state.expires) throw new Error("No pending pairing");
+    if (state.expires * 1000 <= Date.now()) {
+      // The machine may have consumed the secret and posted its Welcome
+      // before this tab crashed. Only read what the service already kept.
+      const page = await outbox.read(state.cursor, 1);
+      if (!page.items.length) throw new Error("Pairing secret expired");
+      await join(page.items[0]);
+      return;
+    }
+    // A lost acceptance reply can only resend these exact saved bytes.
+    await relay.send(destination, decode(state.request));
+    const timeout = AbortSignal.timeout(Math.max(1, Math.min(2147483647, state.expires * 1000 - Date.now())));
+    const until = signal ? AbortSignal.any([timeout, signal]) : timeout;
+    for await (const entry of watch(outbox.watch(state.cursor), until)) {
+      await join(entry);
+      return;
+    }
+    throw new Error("Outbox closed before Welcome");
+  }
+
+  async function pair(input: string, signal?: AbortSignal) {
+    const token = await invitation(input, destination);
+    const requestId = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", decode(token.secret))));
+    await store.lock("pair", async () => {
+      const status = await store.run((_client, s) => {
+        if (s.joined) throw new Error("Device already paired");
+        if (s.admissionKey && (s.admissionKey !== token.key || s.group !== token.group || s.mlsKey !== token.mlsKey)) {
+          throw new Error("Pairing destination changed");
+        }
+        const previous = !!s.admissionKey;
+        s.group = token.group;
+        s.mlsKey = token.mlsKey;
+        s.admissionKey = token.key;
+        return { result: { previous, admitted: s.admitted, pending: !!s.request && s.requestId === requestId }, save: true };
+      });
+      if (!status.admitted) {
+        try {
+          const accepted = await relay.accept(destination, token.key);
+          if (accepted.user !== user || accepted.destination !== destination) throw new Error("Unexpected admission");
+        } catch (err) {
+          // A lost accept response leaves a reservation. The pinned Welcome
+          // still authenticates the machine in that reservation on retry.
+          if (!status.previous || !(err instanceof PlexusFailure) || err.code !== "name-taken") throw err;
+        }
+        await store.run((_client, s) => { s.admitted = true; return { result: undefined, save: true }; });
+      }
+      if (!status.pending) {
+        const device = await store.run((endpoint, s) => ({
+          result: { identity: decode(s.identity), key: endpoint().key(), package: endpoint().key_package() }, save: true,
+        }));
+        const packet = await registration(token, device.identity, device.key, device.package);
+        await store.run((_client, s) => {
+          s.request = encode(packet);
+          s.requestId = requestId;
+          s.expires = token.expires;
+          return { result: undefined, save: true };
+        });
+      }
+      await resumePair(signal);
+    });
+  }
+
+  async function deliverPending() {
+    const pending = await store.run((endpoint, s) => ({ result: s.pendingText === undefined ? undefined : head(endpoint()) }));
+    if (!pending) return;
+    const offset = await relay.send(destination, pending);
+    const message = await store.run((endpoint, s) => {
+      if (s.pendingText === undefined) throw new Error("Pending message text is missing");
+      endpoint().acknowledge(pending);
+      const message: StoredMessage = { direction: "inbox", at: null, offset: offset.toString(), sealed: encode(pending), text: s.pendingText };
+      delete s.pendingText;
+      return { result: message, save: true, message };
+    });
+    return record(user, destination, message);
+  }
+
+  const flush = () => store.lock("send", deliverPending);
+  async function send(text: string) {
+    if (typeof text !== "string") throw new TypeError("Expected message text");
+    return store.lock("send", async () => {
+      await deliverPending();
+      await store.run((endpoint, s) => {
+        if (!s.joined) throw new Error("Device has not joined");
+        const sealed = endpoint().seal_bytes(utf8.encode(text));
+        if (sealed.length > 1024 * 1024) throw new Error("Message exceeds the relay limit");
+        s.pendingText = text;
+        return { result: undefined, save: true };
+      });
+      return (await deliverPending())!;
+    });
+  }
+
+  async function gap(first: bigint) {
+    const after = await store.run((_client, s) => {
+      const after = BigInt(s.cursor);
+      if (first > after + 1n) s.cursor = (first - 1n).toString();
+      return { result: after, save: first > after + 1n };
+    });
+    if (first > after + 1n) throw new RelayGap(after, first);
+  }
+
+  async function* follow(signal?: AbortSignal) {
+    const cursor = await store.run((_client, s) => {
+      if (!s.joined) throw new Error("Device has not joined");
+      return { result: BigInt(s.cursor) };
+    });
+    try {
+      for await (const entry of watch(outbox.watch(cursor), signal)) {
+        await gap(entry.offset);
+        const message = await store.run((endpoint, s) => {
+          if (entry.offset <= BigInt(s.cursor)) return { result: undefined };
+          const opened = endpoint().open_at(entry.sealed, entry.offset);
+          let text;
+          try { text = new TextDecoder("utf-8", { fatal: true }).decode(opened); }
+          finally { opened.fill(0); }
+          const message: StoredMessage = { direction: "outbox", offset: entry.offset.toString(), at: entry.at.toString(),
+            sealed: encode(entry.sealed), text };
+          s.cursor = message.offset;
+          return { result: message, message, save: true };
+        });
+        if (message) yield record(user, destination, message);
+      }
+    } catch (err) {
+      if (err instanceof PlexusFailure && err.code === "gap") {
+        const payload: ReadError = err.payload;
+        if (payload.tag === "gap") await gap(payload.val.first);
+      }
+      throw err;
+    }
+  }
+
+  return {
+    pair, send, flush, follow,
+    resumePair: (signal?: AbortSignal) => store.lock("pair", () => resumePair(signal)),
+    history: async () => (await store.history()).map(message => record(user, destination, message)),
+    destroy: () => mounted.destroy(),
+  };
+}

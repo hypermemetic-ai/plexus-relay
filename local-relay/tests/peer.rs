@@ -1,7 +1,10 @@
 //! Exercise the production public service, private door, and local relay over pinned WSS.
+#[path = "support/paired.rs"]
+mod paired;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::future::LocalBoxFuture;
 use local_relay::LocalRelay;
+use paired::Paired;
 use plexus::tls::{Dial, Identity};
 use plexus::{Caller, Connection, PeerInterface, Server, peer};
 use rusqlite::Connection as Sql;
@@ -160,6 +163,18 @@ impl Fixture {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap()
+    }
+
+    fn paired(&self, seed: u8) -> Paired {
+        let db = Sql::open(self.dir.path().join("relay/relay.db")).unwrap();
+        let id = db
+            .query_row(
+                "SELECT id FROM admissions WHERE public_key=?1",
+                [key(seed).principal()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        Paired::new(&self.local_dir(seed), NAME, key(seed).principal(), id)
     }
 
     fn kept(&self, seed: u8) -> Vec<(u64, Vec<u8>)> {
@@ -362,11 +377,13 @@ async fn offline_entries_arrive_once_in_order_and_echo_on_reconnect() {
     let (_service, url) = f.start(&[ALICE]).await;
     let alice = person(&url, ALICE).await;
     accept(&alice, NAME, LAPTOP).await;
+    let mut group = f.paired(LAPTOP);
     let expected = vec![(1, vec![0, 255]), (2, vec![]), (3, vec![33])];
-    for (offset, bytes) in &expected {
+    let sealed: Vec<_> = expected.iter().map(|(n, b)| (*n, group.seal(b))).collect();
+    for (offset, bytes) in &sealed {
         assert_eq!(send(&alice, bytes).await, *offset);
     }
-    assert_eq!(send(&alice, &expected[0].1).await, 1);
+    assert_eq!(send(&alice, &sealed[0].1).await, 1);
     // Exercise the age check on one-hour-old entries without sleeping an hour.
     let db = Sql::open(f.dir.path().join("relay/relay.db")).unwrap();
     assert_eq!(
@@ -376,15 +393,18 @@ async fn offline_entries_arrive_once_in_order_and_echo_on_reconnect() {
     );
     assert_eq!(destination(&alice).await["connected"], false);
     let mut local = f.local_process();
-    assert_eq!(await_echo(&alice, ALICE, 3).await, expected);
+    assert_eq!(
+        group.read(false, await_echo(&alice, ALICE, 3).await),
+        expected
+    );
     local.kill().await.unwrap();
     connected(&alice, false).await;
     let _local = f.local_process();
-    assert_eq!(send(&alice, &[4]).await, 4);
+    assert_eq!(send(&alice, &group.seal(&[4])).await, 4);
     let mut all = expected;
     all.push((4, vec![4]));
-    assert_eq!(await_echo(&alice, ALICE, 4).await, all);
-    assert_eq!(f.kept(LAPTOP), all);
+    assert_eq!(group.read(false, await_echo(&alice, ALICE, 4).await), all);
+    assert_eq!(group.read(true, f.kept(LAPTOP)), all);
 }
 
 #[tokio::test]
@@ -393,18 +413,22 @@ async fn relay_restarts_after_append_and_local_dials_again() {
     let (mut service, url) = f.start(&[ALICE]).await;
     let alice = person(&url, ALICE).await;
     accept(&alice, NAME, LAPTOP).await;
+    let mut group = f.paired(LAPTOP);
     let local = f.local_process();
     connected(&alice, true).await;
     signal(&local, "-STOP");
-    assert_eq!(send(&alice, &[42]).await, 1);
+    assert_eq!(send(&alice, &group.seal(&[42])).await, 1);
     assert!(f.kept(LAPTOP).is_empty());
     service.kill().await.unwrap();
     signal(&local, "-CONT");
     let (_service, url) = f.start(&[ALICE]).await;
     let alice = person(&url, ALICE).await;
     let expected = vec![(1, vec![42])];
-    assert_eq!(await_echo(&alice, ALICE, 1).await, expected);
-    assert_eq!(f.kept(LAPTOP), expected);
+    assert_eq!(
+        group.read(false, await_echo(&alice, ALICE, 1).await),
+        expected
+    );
+    assert_eq!(group.read(true, f.kept(LAPTOP)), expected);
 }
 
 #[tokio::test]
@@ -413,10 +437,15 @@ async fn silent_session_expires_and_the_same_key_replaces_it() {
     let (_service, url) = f.start(&[ALICE]).await;
     let alice = person(&url, ALICE).await;
     accept(&alice, NAME, LAPTOP).await;
+    let mut group = f.paired(LAPTOP);
     let local = f.local_process();
     connected(&alice, true).await;
-    assert_eq!(send(&alice, &[8]).await, 1);
-    assert_eq!(await_echo(&alice, ALICE, 1).await, [(1, vec![8])]);
+    let eight = group.seal(&[8]);
+    assert_eq!(send(&alice, &eight).await, 1);
+    assert_eq!(
+        group.read(false, await_echo(&alice, ALICE, 1).await),
+        [(1, vec![8])]
+    );
     signal(&local, "-STOP");
     // Duplicate sends wake the relay without providing a new entry to deliver.
     // They must not defer an idle position probe indefinitely.
@@ -425,7 +454,7 @@ async fn silent_session_expires_and_the_same_key_replaces_it() {
     let sending = tokio::spawn(async move {
         let mut sends = 0;
         loop {
-            assert_eq!(send(&writer, &[8]).await, 1);
+            assert_eq!(send(&writer, &eight).await, 1);
             sends += 1;
             tokio::select! {
                 _ = &mut done => return sends,
@@ -443,9 +472,9 @@ async fn silent_session_expires_and_the_same_key_replaces_it() {
     assert!(sending.await.unwrap() > 1);
     let _replacement = f.local_process();
     connected(&alice, true).await;
-    assert_eq!(send(&alice, &[9]).await, 2);
+    assert_eq!(send(&alice, &group.seal(&[9])).await, 2);
     assert_eq!(
-        await_echo(&alice, ALICE, 2).await,
+        group.read(false, await_echo(&alice, ALICE, 2).await),
         [(1, vec![8]), (2, vec![9])]
     );
 }
@@ -456,8 +485,9 @@ async fn retention_gap_is_durable_visible_and_delivery_resumes() {
     let (_service, url) = f.start(&[ALICE]).await;
     let alice = person(&url, ALICE).await;
     accept(&alice, NAME, LAPTOP).await;
-    assert_eq!(send(&alice, &[1]).await, 1);
-    assert_eq!(send(&alice, &[2]).await, 2);
+    let mut group = f.paired(LAPTOP);
+    assert_eq!(send(&alice, &group.seal(&[1])).await, 1);
+    assert_eq!(send(&alice, &group.seal(&[2])).await, 2);
     let db = Sql::open(f.dir.path().join("relay/relay.db")).unwrap();
     // Age the first accepted inbox entry; the production retention sweep runs on read.
     assert_eq!(
@@ -466,7 +496,10 @@ async fn retention_gap_is_durable_visible_and_delivery_resumes() {
         1
     );
     let mut local = f.local_process();
-    assert_eq!(await_echo(&alice, ALICE, 1).await, [(1, vec![2])]);
+    assert_eq!(
+        group.read(false, await_echo(&alice, ALICE, 1).await),
+        [(1, vec![2])]
+    );
     local.kill().await.unwrap();
     let output = local.wait_with_output().await.unwrap();
     let notice = String::from_utf8(output.stderr).unwrap();
@@ -484,12 +517,15 @@ async fn retention_gap_is_durable_visible_and_delivery_resumes() {
     let gap = destination(&alice).await;
     assert_eq!(gap["last-gap"], json!({"after":0,"first":2}));
     let _local = f.local_process();
-    assert_eq!(send(&alice, &[3]).await, 3);
+    assert_eq!(send(&alice, &group.seal(&[3])).await, 3);
     assert_eq!(
-        await_echo(&alice, ALICE, 2).await,
+        group.read(false, await_echo(&alice, ALICE, 2).await),
         [(1, vec![2]), (2, vec![3])]
     );
-    assert_eq!(f.kept(LAPTOP), [(2, vec![2]), (3, vec![3])]);
+    assert_eq!(
+        group.read(true, f.kept(LAPTOP)),
+        [(2, vec![2]), (3, vec![3])]
+    );
 }
 
 #[tokio::test]
@@ -522,10 +558,14 @@ async fn first_claimant_cannot_receive_the_local_relays_bytes() {
     assert_eq!(destination(&alice).await["connected"], false);
     call(&alice, "simple_relay.forget", json!({"name":"wrong-name"})).await;
     accept(&alice, NAME, LAPTOP).await;
+    let mut group = f.paired(LAPTOP);
     let url = f.door_url();
     let task = tokio::spawn(async move { local.run(&url).await });
-    assert_eq!(send(&alice, &[0xa1]).await, 1);
-    assert_eq!(await_echo(&alice, ALICE, 1).await, [(1, vec![0xa1])]);
+    assert_eq!(send(&alice, &group.seal(&[0xa1])).await, 1);
+    assert_eq!(
+        group.read(false, await_echo(&alice, ALICE, 1).await),
+        [(1, vec![0xa1])]
+    );
     task.abort();
 }
 
@@ -699,12 +739,14 @@ async fn hundred_connected_relays_keep_their_own_logs_outside_the_tree() {
     for (local, user) in (1..=100).zip(users) {
         let c = person(&url, user).await;
         accept(&c, NAME, local).await;
+        let mut group = f.paired(local);
+        let msg = group.seal(&[local]);
         let relay = f.local(user, local, NAME);
         let door = f.door_url();
         tasks.spawn(async move { relay.run(&door).await });
-        clients.push((local, user, c));
+        clients.push((local, user, c, group, msg));
     }
-    for (_, _, c) in &clients {
+    for (_, _, c, _, _) in &clients {
         connected(c, true).await;
     }
     let tree = call(&clients[0].2, "_tree", json!({})).await;
@@ -715,12 +757,15 @@ async fn hundred_connected_relays_keep_their_own_logs_outside_the_tree() {
         .map(|p| p["place"].as_str().unwrap())
         .collect::<Vec<_>>();
     assert_eq!(places, ["simple_relay", "simple_relay.outbox"]);
-    for (local, _, c) in &clients {
-        assert_eq!(send(c, &[*local]).await, 1);
+    for (_, _, c, _, msg) in &clients {
+        assert_eq!(send(c, msg).await, 1);
     }
-    for (local, user, c) in &clients {
-        assert_eq!(await_echo(c, *user, 1).await, [(1, vec![*local])]);
-        assert_eq!(f.kept(*local), [(1, vec![*local])]);
+    for (local, user, c, group, _) in &clients {
+        assert_eq!(
+            group.read(false, await_echo(c, *user, 1).await),
+            [(1, vec![*local])]
+        );
+        assert_eq!(group.read(true, f.kept(*local)), [(1, vec![*local])]);
         assert_eq!(destination(c).await["connected"], true);
     }
 }

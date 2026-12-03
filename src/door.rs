@@ -4,7 +4,7 @@ use crate::{
     store::{Direction, RelayStore, StoreError},
 };
 use plexus::{
-    Caller, PeerInterface, Server, peer,
+    Caller, Channel, PeerInterface, Server, peer,
     tls::{Identity, Listen},
 };
 use sha2::{Digest, Sha256};
@@ -83,6 +83,14 @@ impl Door {
     }
 
     pub async fn serve(&self, tcp: TcpListener) -> io::Result<()> {
+        self.serve_with(tcp, |channel| channel).await
+    }
+
+    /// Decorate each authenticated channel before exchanging the Plexus peer offers.
+    pub async fn serve_with<F>(&self, tcp: TcpListener, wrap: F) -> io::Result<()>
+    where
+        F: Fn(Channel) -> Channel + Send + Sync + Clone + 'static,
+    {
         let pending = Arc::new(Semaphore::new(64));
         let mut sessions = JoinSet::new();
         loop {
@@ -95,8 +103,9 @@ impl Door {
                     };
                     let Ok(permit) = pending.clone().try_acquire_owned() else { continue };
                     let door = self.clone();
+                    let wrap = wrap.clone();
                     sessions.spawn(async move {
-                        let bound = timeout(HANDSHAKE, door.bind(stream)).await;
+                        let bound = timeout(HANDSHAKE, door.bind(stream, wrap)).await;
                         drop(permit);
                         match bound {
                             Ok(Ok(run)) => run.await,
@@ -116,10 +125,14 @@ impl Door {
         }
     }
 
-    async fn bind(
+    async fn bind<F>(
         &self,
         stream: TcpStream,
-    ) -> io::Result<impl Future<Output = io::Result<()>> + use<>> {
+        wrap: F,
+    ) -> io::Result<impl Future<Output = io::Result<()>> + use<F>>
+    where
+        F: FnOnce(Channel) -> Channel,
+    {
         let keys = self.store.accepted_keys().map_err(storage)?;
         let listen = Listen::new(&self.me, keys.iter().map(String::as_str))?;
         let (channel, key) = listen.accept(stream).await?;
@@ -139,7 +152,7 @@ impl Door {
         );
         server.hello(&door_interface(&admission.user, &admission.destination));
         let (conn, offered, driver) =
-            peer::accept(channel, Caller::new(key.clone()), Arc::new(server)).await?;
+            peer::accept(wrap(channel), Caller::new(key.clone()), Arc::new(server)).await?;
         if offered != SimpleInbox::HASH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

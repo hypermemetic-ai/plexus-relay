@@ -1,6 +1,5 @@
 use plexus::tls::Identity;
-use simple_relay::{door::Door, simple_relay::SimpleRelay, store::RelayStore};
-use std::time::Duration;
+use simple_relay::{door::Door, store::RelayStore};
 
 fn main() -> std::io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -17,21 +16,7 @@ fn main() -> std::io::Result<()> {
         ));
     }
     let store = RelayStore::open();
-    let relay = SimpleRelay::new(store.clone());
-    let peers = store.clone();
-    let app = plexus::main([plexus::namespace("simple_relay", relay)]).configure(move |server| {
-        // The listener authenticates its allow-listed people by key.
-        server.authorize_grants(|_, _, roles| roles.contains(&"person"));
-        tokio::spawn(async move {
-            let mut sweep = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                sweep.tick().await;
-                if let Err(error) = store.prune() {
-                    eprintln!("relay retention sweep failed: {error:?}");
-                }
-            }
-        });
-    });
+    let app = simple_relay::application(store.clone());
     let app = if let Some(addr) = std::env::var_os("SIMPLE_RELAY_DOOR") {
         let addr = addr
             .to_str()
@@ -39,7 +24,7 @@ fn main() -> std::io::Result<()> {
             .ok_or_else(|| std::io::Error::other("SIMPLE_RELAY_DOOR must be an IP:port"))?;
         let key = option("--key-file")
             .ok_or_else(|| std::io::Error::other("SIMPLE_RELAY_DOOR requires --key-file"))?;
-        let door = Door::new(peers, Identity::from_key_file(key)?);
+        let door = Door::new(store, Identity::from_key_file(key)?);
         app.with_listener(move |_| async move {
             let tcp = tokio::net::TcpListener::bind(addr).await?;
             eprintln!("local relay door wss://{}/", tcp.local_addr()?);
