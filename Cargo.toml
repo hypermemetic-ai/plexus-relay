@@ -1,0 +1,17 @@
+[package]
+name = "simple-relay"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+futures = "0.3"
+plexus = { path = "../plexus", features = ["tls", "store"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["sync", "time"] }
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "process", "io-util"] }
