@@ -76,6 +76,58 @@ If the machine disappears, an append or receipt fails, or the watch ends before 
 
 On 2026-12-03, 25 sequential `echo.say` calls on a warm, paired headless Chromium session took **2,331.2 ms**, or **10.72 calls/s**. Median latency was **87.4 ms** and p95 was **112.1 ms**. The measurement includes the two durable logs, browser storage, MLS and the debug fixture's frame capture. The [channel check](check/README.md#sealed-plexus-channel) reproduces the measurement.
 
+## Use the same terminal at the machine and in the browser
+
+Before starting the daemon, put `locus.json` in its destination data directory. Supply absolute paths to the executable and each permitted working directory. For example, an owner who wants to allow Claude in one project could supply the following file, with paths replaced for their machine.
+
+```json
+{
+  "programs": {"claude": ["/opt/agents/bin/claude"]},
+  "folders": ["/home/owner/project"],
+  "env": {"HOME": "/home/owner", "TERM": "xterm-256color", "PATH": "/usr/bin:/bin"}
+}
+```
+
+A missing list allows no starts. The daemon reads the list at startup. Folder matching is exact after resolving symlinks and `..`. A program's array contains its executable and any fixed arguments. The caller selects only the program name and working directory. The child gets the configured environment and a default `SHELL=/bin/sh`.
+
+With the daemon running, the owner can start the listed program from its project directory.
+
+```sh
+relay run claude
+```
+
+The CLI selects the sole running destination under the default data directory. Use `--destination NAME` to choose one, or pass the daemon's `--data DIR` and any `--key-file FILE` override. The owner connection is mutually authenticated TLS on 127.0.0.1. It works while the destination is disconnected from the public service. `relay join SESSION` opens an existing terminal at its current screen. Adding `--after OFFSET` resumes from a saved output or resize offset.
+
+The paired headless page module can list sessions and follow the one started at the machine.
+
+```ts
+const session = await device.connect();
+try {
+  const terminals = await session.terminals();
+  const [chat] = await terminals.sessions();
+  const decoder = new TextDecoder();
+  for await (const { frame, offset } of terminals.follow(chat.id)) {
+    if (frame.tag === "screen") console.log(offset, frame.val.text);
+    if (frame.tag === "output") console.log(offset, decoder.decode(frame.val, { stream: true }));
+  }
+} finally {
+  await session.close();
+}
+```
+
+A page with input permission can call `await terminals.write(chat.id, new TextEncoder().encode("hello\r"))` while following. `follow(id)` gives the current screen, then live changes. `follow(id, 0n)` reads the session from the beginning, and `follow(id, offset)` resumes strictly after that event. Each PTY has one local output log. Ended sessions remain readable for the daemon's lifetime.
+
+Device administration commands at the machine take the same destination flags.
+
+```sh
+relay devices
+relay watch-only DEVICE
+relay allow-input DEVICE
+relay remove DEVICE
+```
+
+Use the `mls:…` identifier printed by `relay devices`. Pairing grants terminal input by default. Watch-only devices can list sessions and read their output. The daemon checks permission for each mutation and each chunk of streamed input. Removal commits an MLS epoch change, interrupts the open channel, and rejects earlier-epoch input. The terminal and its log stay available to the owner. The supplied pairing build enrolls one browser. Enrolling another device with the retained owner's credential belongs to RELAY-6. For a pairing that predates the stored device pin, the first sealed channel handshake recovers it from the authenticated roster.
+
 ## Axon walkthrough
 
 Run these commands in `simple-relay/` with the supplied Plexus checkouts beside it. Build the LLINK-9 version of Axon for its keyed-child syntax.

@@ -57,6 +57,14 @@ The channel check uses the debug service, the `relay` executable, and a paired h
 
 The benchmark runs one warm-up and 25 sequential short `echo.say` calls in Chromium 151.0.7922.34 over loopback. It measures from the generated client invocation through the decoded reply, with actual durable commits, verbose service capture and debug-only local invocation tracing enabled. This run measured **87.4 ms median**, **112.1 ms p95**, and **10.72 calls/s** over **2,331.2 ms**. Pairing and channel setup precede the timed interval.
 
+## Shared terminal
+
+`node --test check/terminal.test.mjs` exercises the generated locus client over a paired Chromium session. The fixture writes a Python stand-in into a temporary directory and lists its absolute path and one project directory in the machine's launch policy. It requires Python 3 at `/usr/bin/python3`.
+
+The first test runs the stand-in through `relay run`, writes from the owner's terminal before opening the page, and checks the current screen. The page then sends 72 writes during 224 lines of PTY output. The check compares all live bytes with the local terminal and replays the same bytes from the page's saved offset.
+
+The second test rejects an unknown program, the executable path as a program name, and unlisted folders reached through a symlink or `..`. It starts the listed program through the page and joins with `relay join`. It changes the device to watch-only while the stream is open, checks that new output arrives and input is refused, then removes the device. The local terminal continues to receive and type. The child's input transcript and the interrupted browser stream verify which messages reached each endpoint.
+
 ## Native build and regression checks
 
 All commands below ran from `simple-relay/` on 2026-12-03.

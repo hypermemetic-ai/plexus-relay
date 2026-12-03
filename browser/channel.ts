@@ -1,5 +1,6 @@
 import { Codec, Connection, type Channel } from "./plexus-rt.ts";
 import { EchoClient } from "./echo.plexus.ts";
+import { Terminals } from "./terminals.ts";
 
 // Every field below is inside one MLS private message. Only a complete
 // reassembled frame is passed to the Plexus codec.
@@ -155,6 +156,7 @@ export async function openLocal(
     monitor = setTimeout(checkConnection, 2000);
     return {
       echo: new EchoClient(connection),
+      terminals: () => new Terminals(connection).bind(),
       async close() {
         stop();
         await Promise.all([closing, reader]);

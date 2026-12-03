@@ -1,4 +1,6 @@
-//! A machine serves SimpleInbox to the relay and Echo to its paired device.
+//! A machine serves SimpleInbox to the relay and local activations to its paired device.
+mod device_access;
+pub use device_access::devices;
 #[cfg(test)]
 extern crate self as local_relay;
 pub mod pairing;
@@ -27,6 +29,7 @@ pub struct LocalRelay {
     store: Arc<Store>,
     home: String,
     expects: String,
+    locus: locus::locus::Locus,
 }
 
 impl LocalRelay {
@@ -55,11 +58,33 @@ impl LocalRelay {
             )?),
             home: relay_key.into(),
             expects: door_interface(user, destination),
+            locus: locus::locus::Locus::new(
+                Box::new(locus::terminal::pty::Pty),
+                locus::Programs::load(&dir.join("locus.json"))?,
+            ),
         })
+    }
+
+    /// The machine-key listener and sealed sessions share the same PTYs.
+    pub fn owner_server(&self) -> Arc<Server> {
+        let mut server = Server::new();
+        devices::serve(
+            devices::Devices::new(self.store.clone()),
+            &mut server,
+            "devices",
+        );
+        locus::locus::serve(
+            self.locus.clone(),
+            &mut server,
+            locus::locus::Locus::NAMESPACE,
+        );
+        server.hello(locus::locus::Locus::HASH);
+        Arc::new(server)
     }
 
     /// Serve the door session and carry local calls while it stays connected.
     pub async fn session(&self, url: &str) -> io::Result<()> {
+        let mut removed = self.store.removed.subscribe();
         let (active, changes) = watch::channel(None);
         let (delivered, packets) = mpsc::unbounded_channel();
         let shake = async {
@@ -88,9 +113,13 @@ impl LocalRelay {
         };
         let (conn, peer) = timeout(HANDSHAKE, shake).await??;
         tokio::select! {
+            // A committed removal ends every call, including an idle watcher.
+            // Reconnect to deliver the durable membership commit.
+            biased;
+            _ = removed.changed() => Ok(()),
             result = peer => result,
             result = self.post_pending(changes, RelayDoor::client(conn.clone())) => result,
-            result = channel::serve(&self.store, packets, RelayDoor::client(conn)) => result,
+            result = channel::serve(&self.store, &self.locus, packets, RelayDoor::client(conn)) => result,
         }
     }
 
@@ -100,6 +129,7 @@ impl LocalRelay {
         door: <RelayDoor as PeerInterface>::Client,
     ) -> io::Result<()> {
         loop {
+            let posting = self.store.posting.read().await;
             let admission = *changes.borrow_and_update();
             if let Some(admission) = admission
                 && let Some((offset, sealed)) =
@@ -113,6 +143,7 @@ impl LocalRelay {
                     .map_err(io::Error::other)?;
                 continue;
             }
+            drop(posting);
             changes.changed().await.map_err(io::Error::other)?;
         }
     }
@@ -202,7 +233,7 @@ impl LocalInbox for Receiver {
 }
 
 mod echo_activation;
-pub use echo_activation::{echo, echo_server};
+pub use echo_activation::{echo, echo_server, paired_server};
 mod channel;
 
 #[cfg(test)]

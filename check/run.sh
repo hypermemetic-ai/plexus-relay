@@ -8,3 +8,4 @@ npm --prefix browser run build
 npm --prefix browser run test:contract
 node --test check/evidence.test.mjs check/nonmember.test.mjs check/relay.test.mjs check/prototype.test.mjs browser/pair-recovery.test.mjs
 node --test check/channel.test.mjs
+node --test check/terminal.test.mjs

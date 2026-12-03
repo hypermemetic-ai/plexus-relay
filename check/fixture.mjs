@@ -156,5 +156,6 @@ export async function fixture(t) {
     return {page, context, cdp, authenticatorId, load, pair};
   }
   return {dir, logPath, keyPath, person, local, startLocal, killLocal, echoEvents, rotate, device,
+    localDir: name => join(work, name),
     stopService, localDb: name => join(work,name,"local.db")};
 }

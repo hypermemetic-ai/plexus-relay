@@ -5,10 +5,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use local_relay::{LocalRelay, pairing};
+mod terminal_cli;
+
+use local_relay::{LocalRelay, devices::Devices, pairing};
+use locus::locus::Locus;
+use plexus::PeerInterface;
 use plexus::tls::Identity;
 
-const USAGE: &str = "relay pair --name NAME [--data DIR] [--key-file FILE] [--origin http://localhost:PORT]\nrelay --destination NAME --server-key PIN --user PERSON --url wss://HOST:PORT [--data DIR] [--key-file FILE]";
+const USAGE: &str = "\
+relay pair --name NAME [--origin http://localhost:PORT]
+relay --destination NAME --server-key PIN --user PERSON --url wss://HOST:PORT
+relay run PROGRAM [--cwd DIR] [--destination NAME]
+relay join SESSION [--after OFFSET] [--destination NAME]
+relay devices [--destination NAME]
+relay watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
+All commands accept --data DIR and --key-file FILE.";
 
 fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {
     if let Some(file) = explicit {
@@ -42,45 +53,109 @@ fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::
 async fn main() -> io::Result<()> {
     let usage = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
     let mut args = std::env::args_os().skip(1).peekable();
-    let pair = args.next_if(|a| a == "pair").is_some();
+    let command = args
+        .next_if(|arg| !arg.to_string_lossy().starts_with('-'))
+        .unwrap_or_default();
+    let command = command.to_str().ok_or_else(usage)?;
+    let subject = match command {
+        "run" | "join" | "watch-only" | "allow-input" | "remove" => {
+            let subject = args.next().ok_or_else(usage)?;
+            subject.into_string().map_err(|_| usage())?
+        }
+        "" | "pair" | "devices" => String::new(),
+        _ => return Err(usage()),
+    };
     let mut options = HashMap::new();
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!("{USAGE}");
             return Ok(());
         }
-        let name = arg.to_str().ok_or_else(usage)?;
-        if !(matches!(name, "--data" | "--key-file")
-            || pair && matches!(name, "--origin" | "--name")
-            || !pair && matches!(name, "--server-key" | "--user" | "--destination" | "--url"))
-        {
-            return Err(usage());
-        }
-        if options
-            .insert(arg, args.next().ok_or_else(usage)?)
-            .is_some()
+        let flag = arg.to_str().ok_or_else(usage)?;
+        let allowed = matches!(flag, "--data" | "--key-file")
+            || flag == "--destination" && command != "pair"
+            || match command {
+                "" => matches!(flag, "--server-key" | "--user" | "--url"),
+                "pair" => matches!(flag, "--origin" | "--name"),
+                "run" => flag == "--cwd",
+                "join" => flag == "--after",
+                _ => false,
+            };
+        if !allowed
+            || options
+                .insert(arg, args.next().ok_or_else(usage)?)
+                .is_some()
         {
             return Err(usage());
         }
     }
     let get = |name: &str| options.get(OsStr::new(name)).filter(|v| !v.is_empty());
     let text = |name: &str| get(name).and_then(|v| v.to_str()).ok_or_else(usage);
-    let name = text(if pair { "--name" } else { "--destination" })?;
-    if !plexus::ContextKeys::valid_value(name) {
+    let flag = if command == "pair" {
+        "--name"
+    } else {
+        "--destination"
+    };
+    let name = get(flag).map(|_| text(flag)).transpose()?;
+    if name.is_some_and(|n| !plexus::ContextKeys::valid_value(n))
+        || matches!(command, "" | "pair") && name.is_none()
+    {
         return Err(usage());
     }
     let dir = if let Some(dir) = get("--data") {
         PathBuf::from(dir)
     } else {
         let home = std::env::var_os("HOME").ok_or_else(usage)?;
+        let root = PathBuf::from(home).join(".local/share/simple-relay");
         // Encode the name as a single filesystem component, including "." and "..".
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        PathBuf::from(home)
-            .join(".local/share/simple-relay")
-            .join(URL_SAFE_NO_PAD.encode(name))
+        match name {
+            Some(name) => root.join(URL_SAFE_NO_PAD.encode(name)),
+            None => terminal_cli::running(&root)?,
+        }
     };
-    let me = local_identity(&dir, get("--key-file"), pair)?;
-    if pair {
+    let me = local_identity(&dir, get("--key-file"), command == "pair")?;
+    if !matches!(command, "pair" | "") {
+        let conn = terminal_cli::connect(&dir, &me).await?;
+        match command {
+            "run" | "join" => {
+                let client = Locus::client(conn);
+                let id = if command == "run" {
+                    let cwd = get("--cwd")
+                        .map_or_else(std::env::current_dir, |p| Ok(PathBuf::from(p)))?;
+                    terminal_cli::start(&client, &subject, &cwd).await?
+                } else {
+                    subject
+                };
+                let after = get("--after")
+                    .map(|_| text("--after")?.parse().map_err(|_| usage()))
+                    .transpose()?
+                    .or((command == "run").then_some(0));
+                return terminal_cli::join(&client, &id, after).await;
+            }
+            "devices" => {
+                for device in Devices::client(conn)
+                    .list()
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    println!("{device}");
+                }
+            }
+            "remove" => Devices::client(conn)
+                .remove(subject)
+                .await
+                .map_err(io::Error::other)?,
+            "watch-only" | "allow-input" => Devices::client(conn)
+                .watch_only(subject, command == "watch-only")
+                .await
+                .map_err(io::Error::other)?,
+            _ => unreachable!(),
+        }
+        return Ok(());
+    }
+    let name = name.ok_or_else(usage)?;
+    if command == "pair" {
         let origin = match get("--origin") {
             Some(value) => value.to_str().ok_or_else(usage)?,
             None => "http://localhost:43117",
@@ -94,6 +169,7 @@ async fn main() -> io::Result<()> {
         return Err(usage());
     }
     let local = LocalRelay::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
+    let _terminal = terminal_cli::listen(&dir, &me, local.owner_server()).await?;
     local.run(url).await;
     Ok(())
 }

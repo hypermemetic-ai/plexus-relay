@@ -2,9 +2,21 @@
 use plexus::PeerInterface;
 use std::{io::Write, sync::Arc};
 
-pub fn echo_server() -> Arc<plexus::Server> {
+fn with_echo() -> plexus::Server {
     let mut server = plexus::Server::new();
     echo::serve(echo::Echo, &mut server, echo::Echo::NAMESPACE);
+    server
+}
+
+pub fn echo_server() -> Arc<plexus::Server> {
+    Arc::new(with_echo())
+}
+
+pub fn paired_server(locus: locus::locus::Locus) -> Arc<plexus::Server> {
+    let mut server = with_echo();
+    locus::locus::serve(locus, &mut server, locus::locus::Locus::NAMESPACE);
+    // Existing pages pin Echo at hello. The terminal client binds at locus._hash.
+    server.hello(echo::Echo::HASH);
     Arc::new(server)
 }
 

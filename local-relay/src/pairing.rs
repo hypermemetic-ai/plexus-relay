@@ -39,6 +39,9 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS device_pin (
             admission INTEGER PRIMARY KEY, identity BLOB NOT NULL, signing_key BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS device_policy (
+            admission INTEGER PRIMARY KEY, watch_only INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS live_channel (
             admission INTEGER PRIMARY KEY, session BLOB NOT NULL, ended BLOB
         );
@@ -409,6 +412,24 @@ mod tests {
             device.open(&db.pending(1).unwrap().unwrap().1).unwrap(),
             b"hello"
         );
+    }
+
+    #[test]
+    fn pairing_requires_user_verification_to_admit_a_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let invite = token(dir.path());
+        let db = Store::open(dir.path(), "test relay", "test machine", "person", "work").unwrap();
+        let mut device = Endpoint::new(b"test device").unwrap();
+        // Same secret and challenge binding. Presence alone cannot grant access.
+        let message = registration::with_verification(&invite, &mut device, true, false);
+        assert_eq!(db.keep(1, 1, &message).unwrap(), Some(1));
+        assert!(db.pending(1).unwrap().is_none());
+        assert_eq!(db.device_writable(1, b"test device").unwrap(), None);
+
+        let verified = registration::request(&invite, &mut device, true);
+        assert_eq!(db.keep(1, 2, &verified).unwrap(), Some(2));
+        assert!(db.pending(1).unwrap().is_some());
+        assert_eq!(db.device_writable(1, b"test device").unwrap(), Some(true));
     }
 
     #[test]

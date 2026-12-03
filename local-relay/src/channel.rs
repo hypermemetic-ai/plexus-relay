@@ -173,11 +173,11 @@ async fn send(store: &Store, door: &Door, admission: u64, packet: &[u8]) -> io::
 }
 
 pub(crate) async fn serve(
-    store: &Store,
+    store: &Arc<Store>,
+    locus: &locus::locus::Locus,
     mut incoming: mpsc::UnboundedReceiver<Delivery>,
     door: Door,
 ) -> io::Result<()> {
-    let server = crate::echo_server();
     let mut admission = None;
     let mut session: Option<Session> = None;
     loop {
@@ -187,18 +187,28 @@ pub(crate) async fn serve(
                 Some(Delivery::Reset(id)) => {
                     session = None;
                     admission = Some(id);
+                    let _posting = store.posting.read().await;
                     retire(store, &door, id).await?;
                 }
                 Some(Delivery::Kept(offset, packet)) => {
                     let admission = admission.ok_or_else(|| io::Error::other("channel has no admission"))?;
+                    let _posting = store.posting.read().await;
                     match packet {
                         Packet::Open { nonce, identity, .. } => {
+                            if store.device_writable(admission, &identity).map_err(io::Error::other)?.is_none() {
+                                continue;
+                            }
                             drop(session.take());
                             retire(store, &door, admission).await?;
                             let mut id = [0; 16];
                             getrandom::fill(&mut id).map_err(io::Error::other)?;
                             store.begin_channel(admission, &id).map_err(io::Error::other)?;
                             send(store, &door, admission, &envelope(2, &nonce, &id)).await?;
+                            let db = store.clone();
+                            let device = identity.clone();
+                            let server = crate::paired_server(locus.with_write_access(move || {
+                                matches!(db.device_writable(admission, &device), Ok(Some(true)))
+                            }));
                             session = Some(Session::new(id, &identity, &server));
                         }
                         Packet::Data { id, last, data } => {
@@ -227,6 +237,7 @@ pub(crate) async fn serve(
                     None => futures::future::pending().await,
                 }
             } => {
+                let _posting = store.posting.read().await;
                 let offset = send(store, &door, admission.expect("live session"), &chunk?).await?;
                 session.as_mut().expect("live session").waiting = Some(offset);
             }

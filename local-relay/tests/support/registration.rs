@@ -5,6 +5,15 @@ use p256::{SecretKey, elliptic_curve::sec1::ToEncodedPoint, pkcs8::EncodePublicK
 use serde_cbor_2::Value::{Bytes, Integer, Map, Text};
 
 pub fn request(token: &serde_json::Value, device: &mut Endpoint, valid_challenge: bool) -> Vec<u8> {
+    with_verification(token, device, valid_challenge, true)
+}
+
+pub fn with_verification(
+    token: &serde_json::Value,
+    device: &mut Endpoint,
+    valid_challenge: bool,
+    verified: bool,
+) -> Vec<u8> {
     let field = |name: &str| B64.decode(token[name].as_str().unwrap()).unwrap();
     let fingerprint = field("fingerprint");
     let package = device.key_package().unwrap();
@@ -24,7 +33,7 @@ pub fn request(token: &serde_json::Value, device: &mut Endpoint, valid_challenge
     ]
     .into());
     let mut auth = Sha256::digest(b"localhost").to_vec();
-    auth.push(0x45); // UP | UV | AT
+    auth.push(if verified { 0x45 } else { 0x41 }); // UP and AT, with UV only for a verified user
     auth.extend([0u8; 20]); // counter and anonymous AAGUID
     auth.extend((credential_id.len() as u16).to_be_bytes());
     auth.extend(credential_id);

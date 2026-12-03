@@ -196,7 +196,7 @@ export async function openDevice(connection: Connection, user: string, destinati
     if (first > after + 1n) throw new RelayGap(after, first);
   }
 
-  type Opened = { bytes?: Uint8Array; offset: bigint } | { message: StoredMessage };
+  type Opened = { bytes?: Uint8Array; offset: bigint } | { message: StoredMessage } | { removed: true };
 
   async function* messages(signal?: AbortSignal, channel = false) {
     const cursor = await store.run((_client, s) => {
@@ -212,6 +212,15 @@ export async function openDevice(connection: Connection, user: string, destinati
           let opened: Uint8Array;
           try { opened = client.open_at(entry.sealed, entry.offset); }
           catch (err) {
+            // This server enrolls one device. Its only post-enrollment commit
+            // removes that leaf. Authenticate the commit before changing state.
+            try {
+              client.apply_commit_at(entry.sealed, entry.offset);
+              s.joined = false;
+              s.cursor = entry.offset.toString();
+              delete s.pendingText;
+              return { result: { removed: true }, save: true };
+            } catch { /* A forged or replayed commit cannot change membership. */ }
             if (!channel) throw err;
             // A rejected MLS open leaves the ratchet intact. Consume the log
             // position so reconnect cannot get stuck on a poisoned/replayed row.
@@ -232,6 +241,7 @@ export async function openDevice(connection: Connection, user: string, destinati
             sealed: encode(entry.sealed), text };
           return { result: { message }, message, save: true };
         });
+        if (opened && "removed" in opened) throw new Error("This device was removed by the machine");
         if (opened) yield opened;
       }
     } catch (err) {

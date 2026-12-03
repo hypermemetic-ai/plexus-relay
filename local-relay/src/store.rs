@@ -46,7 +46,12 @@ pub(crate) fn open_db(dir: &Path) -> std::io::Result<Connection> {
     Ok(db)
 }
 
-pub(crate) struct Store(Mutex<Connection>);
+pub(crate) struct Store {
+    conn: Mutex<Connection>,
+    // Finish any post made in the old epoch before confirming removal.
+    pub(crate) posting: tokio::sync::RwLock<()>,
+    pub(crate) removed: tokio::sync::watch::Sender<()>,
+}
 
 impl Store {
     pub fn open(
@@ -81,11 +86,15 @@ impl Store {
             ));
         }
         tx.commit().map_err(std::io::Error::other)?;
-        Ok(Self(Mutex::new(db)))
+        Ok(Self {
+            conn: Mutex::new(db),
+            posting: Default::default(),
+            removed: tokio::sync::watch::channel(()).0,
+        })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
-        self.0.lock().expect("local store lock poisoned")
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().expect("local store lock poisoned")
     }
 
     pub fn begin_channel(&self, admission: u64, session: &[u8; 16]) -> Result<()> {
