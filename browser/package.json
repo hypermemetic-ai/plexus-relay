@@ -1,5 +1,5 @@
 {
-  "name": "simple-relay-browser",
+  "name": "plexus-relay-browser",
   "private": true,
   "type": "module",
   "scripts": {

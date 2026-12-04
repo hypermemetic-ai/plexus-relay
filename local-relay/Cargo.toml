@@ -1,8 +1,15 @@
 [package]
-name = "local-relay"
+name = "plexus-relay-local"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[lib]
+name = "local_relay"
+
+[[bin]]
+name = "local-relay"
+path = "src/main.rs"
 
 [[bin]]
 name = "relay"
@@ -15,9 +22,9 @@ base64 = "0.22"
 futures = "0.3"
 getrandom = "0.4"
 hkdf = "0.12"
-locus = { path = "../../locus" }
+plexus-locus = { path = "../../locus" }
 p256 = { version = "0.13", features = ["pkcs8"] }
-plexus = { path = "../../plexus", features = ["tls"] }
+plexus-rpc = { path = "../../plexus", features = ["tls"] }
 plexus-mls-endpoint = { path = "../../../plexus-transport-RELAY-4/crates/plexus-transport-mls/endpoint" }
 plexus-transport-mls = { path = "../../../plexus-transport-RELAY-4/crates/plexus-transport-mls" }
 rustix = { version = "1", features = ["termios"] }
@@ -25,7 +32,7 @@ rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-simple-relay = { path = ".." }
+plexus-relay = { path = ".." }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 url = "2"

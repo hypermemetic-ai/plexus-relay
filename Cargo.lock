@@ -1628,53 +1628,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
-name = "local-relay"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "base64 0.22.1",
- "futures",
- "getrandom 0.4.3",
- "hkdf 0.12.4",
- "locus",
- "p256",
- "plexus",
- "plexus-mls-endpoint",
- "plexus-transport-mls",
- "portable-pty",
- "rusqlite",
- "rustix",
- "serde",
- "serde_cbor_2",
- "serde_json",
- "sha2 0.10.9",
- "simple-relay",
- "tempfile",
- "tokio",
- "url",
- "uuid",
- "webauthn-attestation-ca",
- "webauthn-rs-core",
- "x509-parser 0.16.0",
-]
-
-[[package]]
-name = "locus"
-version = "0.1.0"
-dependencies = [
- "futures",
- "libc",
- "plexus",
- "portable-pty",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "vt100",
-]
-
-[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2060,43 +2013,35 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plexus"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures",
- "plexus-macros",
- "plexus-proto",
- "rcgen",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tungstenite",
- "wit-bindgen 0.63.0",
- "zeroize",
-]
-
-[[package]]
 name = "plexus-gen"
 version = "0.0.0"
 dependencies = [
- "plexus-ir",
+ "plexus-ir-json",
  "serde_json",
 ]
 
 [[package]]
-name = "plexus-ir"
+name = "plexus-ir-json"
 version = "0.0.0"
 dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "plexus-locus"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "libc",
+ "plexus-rpc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "vt100",
 ]
 
 [[package]]
@@ -2105,7 +2050,7 @@ version = "0.0.0"
 dependencies = [
  "heck",
  "plexus-gen",
- "plexus-ir",
+ "plexus-ir-json",
  "proc-macro2",
  "quote",
  "serde_json",
@@ -2136,6 +2081,76 @@ dependencies = [
  "bytestring",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "plexus-relay"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "plexus-rpc",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "plexus-relay-local"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64 0.22.1",
+ "futures",
+ "getrandom 0.4.3",
+ "hkdf 0.12.4",
+ "p256",
+ "plexus-locus",
+ "plexus-mls-endpoint",
+ "plexus-relay",
+ "plexus-rpc",
+ "plexus-transport-mls",
+ "portable-pty",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_cbor_2",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "webauthn-attestation-ca",
+ "webauthn-rs-core",
+ "x509-parser 0.16.0",
+]
+
+[[package]]
+name = "plexus-rpc"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "plexus-macros",
+ "plexus-proto",
+ "rcgen",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tungstenite",
+ "wit-bindgen 0.63.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -2763,21 +2778,6 @@ checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
  "digest 0.11.3",
  "rand_core 0.10.1",
-]
-
-[[package]]
-name = "simple-relay"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures",
- "plexus",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-tungstenite",
 ]
 
 [[package]]
