@@ -1,6 +1,7 @@
 // PASSKEY-4: a further browser joins a machine on its enrolled passkey and the
 // machine's card; the relay cannot stand in as the machine; an earlier page's
 // pairing request is told to reload; a first pairing confirmed at the machine.
+// PASSKEY-6: another device's message offered as the machine's shows nowhere.
 // Run after building browser/dist, relay and the debug-only check-service.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -110,6 +111,19 @@ test("a second browser joins with the card and a touch; both open the next messa
   assert.equal((await take(a.page, 1))[0].text, "after the join");
   assert.equal((await take(b.page, 1))[0].text, "after the join");
   assert.deepEqual((await b.page.evaluate(() => device.history())).map(row => row.text), ["after the join"]);
+
+  // PASSKEY-6: the relay copies A's sealed inbox entry into the outbox both
+  // read. It opens on B (A is a member), but A sealed it, not the machine:
+  // neither shows it, each counts it, and the machine's replies still show.
+  const copied = await a.page.evaluate(async () => (await device.send("only from a")).sealed.toBase64());
+  appendToOutbox(f, name, Buffer.from(copied, "base64"));
+  await a.page.evaluate(() => device.send("then the machine"));
+  for (const d of [a, b]) {
+    assert.deepEqual((await take(d.page, 2)).map(row => row.text), ["only from a", "then the machine"]);
+    assert.equal(await d.page.evaluate(() => device.dropped()), 1);
+  }
+  assert.deepEqual((await b.page.evaluate(() => device.history())).map(row => row.text),
+    ["after the join", "only from a", "then the machine"]);
 
   // Two devices at once: each answered its own key, each a row of its own.
   for (const d of [a, b]) await d.page.evaluate(async () => { window.session = await device.connect(); });

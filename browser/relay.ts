@@ -66,6 +66,10 @@ function stillMember(client: Client) {
   finally { copy?.free(); snapshot.fill(0); }
 }
 
+function same(a: Uint8Array, b: Uint8Array) {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
 function head(client: Client) {
   const message = client.next_outgoing();
   if (!message) return;
@@ -348,12 +352,35 @@ export async function openDevice(connection: Connection, user: string, destinati
             return { result: undefined, save: true };
           }
           const client = endpoint();
+          // PASSKEY-6: the outbox is the machine's alone. An entry that does
+          // not open as a message the machine's leaf sealed (the card's MLS
+          // key) is dropped and counted: one another member sealed (another
+          // device's inbox entry, copied here by the relay), and one that
+          // opens as nothing (this device's own, a replay, a forgery). The
+          // log position is consumed, so no row can hold the reader; on the
+          // channel a session it falls in ends, as an unauthenticated one did.
+          const drop = (): { result: Opened | undefined; save: true } => {
+            s.cursor = entry.offset.toString();
+            s.dropped = (s.dropped ?? 0) + 1;
+            return { result: channel ? { offset: entry.offset } : undefined, save: true };
+          };
           let opened: Uint8Array;
-          try { opened = client.open_at(entry.sealed, entry.offset); }
-          catch (err) {
-            // A commit adds a further device or removes one. Authenticate it
-            // (from the machine's leaf) before changing state, then ask a
-            // copy whether this device can still seal: a removed one cannot.
+          try {
+            const sealed = client.open_from_at(entry.sealed, entry.offset);
+            const sender = sealed.sender;
+            try {
+              opened = sealed.plaintext;
+              if (!s.mlsKey || !same(sender.signature_key, decode(s.mlsKey))) {
+                opened.fill(0);
+                return drop();
+              }
+            } finally { sender.free(); sealed.free(); }
+          }
+          catch {
+            // A commit adds a further device or removes one. The endpoint
+            // takes it only from the machine's leaf (the pin the Welcome was
+            // joined with); then a copy is asked whether this device can
+            // still seal: a removed one cannot.
             try {
               client.apply_commit_at(entry.sealed, entry.offset);
               s.cursor = entry.offset.toString();
@@ -362,11 +389,8 @@ export async function openDevice(connection: Connection, user: string, destinati
               delete s.pendingText;
               return { result: { removed: true }, save: true };
             } catch { /* A forged or replayed commit cannot change membership. */ }
-            if (!channel) throw err;
-            // A rejected MLS open leaves the ratchet intact. Consume the log
-            // position so reconnect cannot get stuck on a poisoned/replayed row.
-            s.cursor = entry.offset.toString();
-            return { result: { offset: entry.offset }, save: true };
+            // A rejected MLS open leaves the ratchet intact.
+            return drop();
           }
           s.cursor = entry.offset.toString();
           if (isChannelPacket(opened)) {
@@ -455,8 +479,12 @@ export async function openDevice(connection: Connection, user: string, destinati
     }
   }
 
+  // How many outbox messages opened as another member's, not the machine's,
+  // and were dropped (PASSKEY-6). Kept with the device's state.
+  const dropped = () => store.run((_client, s) => ({ result: s.dropped ?? 0 }));
+
   return {
-    pair, send, flush, follow, connect, card, join: joinMachine,
+    pair, send, flush, follow, connect, card, dropped, join: joinMachine,
     resumePair: (signal?: AbortSignal, shown?: (fingerprint: string) => void) =>
       store.lock("pair", () => resumePair(signal, shown)),
     history: async () => (await store.history()).map(message => record(user, destination, message)),

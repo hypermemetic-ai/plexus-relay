@@ -77,19 +77,21 @@ test("sealed echo.say and echo.count return as the MLS caller and leave no clear
     // Independently identify which real MLS entries opened to item frames.
     // Each small item fits a single final fragment; ACKs and ends also occupy rows.
     const codec = await Codec.load(), itemEntries = [], rows = [];
-    const open = Client.prototype.open_at;
-    Client.prototype.open_at = function (ciphertext,offset) {
-      const bytes = open.call(this,ciphertext,offset);
+    // The page opens the outbox with open_from_at, to check the sender (PASSKEY-6).
+    const open = Client.prototype.open_from_at;
+    Client.prototype.open_from_at = function (ciphertext,offset) {
+      const opened = open.call(this,ciphertext,offset);
+      const bytes = opened.plaintext;
       if (bytes[4] === 3 && bytes[21] === 1) {
         const frame = bytes.subarray(22);
         if (codec.read(frame) === Kind.item && codec.body(frame)?.text === item) {
           itemEntries.push({index:codec.body(frame).index,offset:Number(offset),sealed:ciphertext.toBase64()});
         }
       }
-      return bytes;
+      return opened;
     };
     try { for await (const value of session.echo.count(4,item)) rows.push(value); }
-    finally { Client.prototype.open_at = open; }
+    finally { Client.prototype.open_from_at = open; }
     return {identity,key,reply,rows,itemEntries,hash:EchoClient.interface};
   }, {argument,item,user:f.person,name});
   assert.deepEqual(observed.reply, {caller:"key:" + observed.key, text:argument});

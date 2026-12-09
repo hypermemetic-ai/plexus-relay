@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 root=$(cd .. && pwd)
 repos=$(cd ../../.. && pwd)
-mls=${MLS_ROOT:-"$repos/plexus-transport-RELAY-4/crates/plexus-transport-mls"}
+mls=${MLS_ROOT:-"$repos/plexus-transport-LTRANSPORT-9/crates/plexus-transport-mls"}
 runtime=${PLEXUS_RT:-"$repos/fresh/plexus-rt"}
 host=${PLEXUS_UI:-"$repos/plexus-ui-LAYERS-39"}
 bindgen=${WASM_BINDGEN:-"$HOME/.cache/plexus-tools/wasm-bindgen-0.2.130/bin/wasm-bindgen"}
