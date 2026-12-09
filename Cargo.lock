@@ -2099,6 +2099,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "plexus-relay-client-check"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "plexus-relay",
+ "plexus-rpc",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "plexus-relay-local"
 version = "0.1.0"
 dependencies = [

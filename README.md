@@ -2,6 +2,10 @@
 
 A standalone Plexus service keeps an inbox and an outbox of opaque bytes for each accepted destination. The machine and browser are members of an MLS group. The local relay serves `SimpleInbox` over a mutually pinned TLS connection, opens incoming private messages and serves a second Plexus connection to its paired browser. The application's public tree mounts the relay at `simple_relay`. Plexus names the generated interface `simple-relay`.
 
+## The client alone
+
+The service is the crate's default feature `server`: the SQLite store, the door's listener, `application()` and the `simple-relay` binary. A dependent that only calls the relay takes `plexus-relay = { …, default-features = false }` and gets the interfaces, their typed clients and wire types (`simple_relay`, `outbox`, `simple_inbox`, `door::door_interface`, `door::relay_door`) with no `rusqlite`. `clients::relay(&conn)` and `clients::outbox(&conn, user, destination)` point the generated clients at the places the relay serves (`simple_relay`, and each outbox as its child), since a generated client calls `<its name>.<method>`. `client-check/` is such a dependent; `cargo test --locked -p plexus-relay-client-check` calls a running relay with it and checks its tree has no SQLite.
+
 ## Try pairing and Echo
 
 From this checkout run the owner check. It builds both programs and the generated browser client and exercises them in headless Chromium with a virtual authenticator. The bare localhost document is the test fixture. The test sign-in is confined to a debug example.

@@ -1,0 +1,19 @@
+[package]
+name = "plexus-relay-client-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A dependent of plexus-relay's client alone: the relay's typed clients over a running service, with no server and no SQLite in its tree."
+
+[lib]
+name = "client_check"
+
+[dependencies]
+# The client alone: what a transport (plexus-mls) takes.
+plexus-relay = { path = "..", default-features = false }
+plexus-rpc = { path = "../../plexus", features = ["tls"] }
+
+[dev-dependencies]
+futures = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "process", "io-util", "rt", "sync", "time"] }

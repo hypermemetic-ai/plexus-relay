@@ -1,5 +1,5 @@
 [workspace]
-members = ["local-relay"]
+members = ["local-relay", "client-check"]
 resolver = "3"
 
 [package]
@@ -14,10 +14,30 @@ name = "simple_relay"
 [[bin]]
 name = "simple-relay"
 path = "src/main.rs"
+required-features = ["server"]
+
+[features]
+default = ["server"]
+# The service: its SQLite store, the door's listener, `application()` and the
+# binary. Off, the crate is its typed clients and wire types alone, with no
+# rusqlite (`default-features = false`; `client-check/` holds that build).
+server = ["plexus-rpc/store"]
+
+[[test]]
+name = "axon"
+required-features = ["server"]
+
+[[example]]
+name = "browser-ir"
+required-features = ["server"]
+
+[[example]]
+name = "check-service"
+required-features = ["server"]
 
 [dependencies]
 futures = "0.3"
-plexus-rpc = { path = "../plexus", features = ["tls", "store"] }
+plexus-rpc = { path = "../plexus", features = ["tls"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
 
