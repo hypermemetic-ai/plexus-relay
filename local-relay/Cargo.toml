@@ -19,8 +19,8 @@ path = "src/bin/relay.rs"
 aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
-# The challenge the machine signs for a joining device (PASSKEY-4), with the
-# MLS key the machine's group was made from.
+# A challenge checked against a card's MLS key (`Challenge::verify`); the
+# machine signs it through the endpoint (PASSKEY-5).
 ed25519-dalek = "2"
 futures = "0.3"
 getrandom = "0.4"

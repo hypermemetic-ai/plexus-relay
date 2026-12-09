@@ -17,7 +17,9 @@
 //!
 //! The challenge's signature is Ed25519 by the machine's MLS key (the card's)
 //! over `"simple-relay/challenge/1" || 0x00 || u8 len || group || ` the
-//! record's bytes between its prefix and its signature. The join's
+//! record's bytes between its prefix and its signature: the endpoint's
+//! `sign_labeled(CHALLENGE_LABEL, …)` (PASSKEY-5), which no MLS verifier
+//! accepts. The join's
 //! assertion is over `challenge("machine-join", nonce || device_key ||
 //! machine_key || group)`. The machine then commits the add through the
 //! ordered queue: the commit, then the Welcome, as a pairing posts them.
@@ -26,7 +28,6 @@ use crate::{
     store::{self, storage},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use ed25519_dalek::Signer;
 use plexus_mls::{
     Keep,
     rusqlite::{OptionalExtension, params},
@@ -37,7 +38,7 @@ pub const ASK: &[u8] = b"RLA1";
 pub const CHALLENGE: &[u8] = b"RLC1";
 pub const JOIN: &[u8] = b"RLJ1";
 /// What the machine's challenge signature begins with.
-pub const CHALLENGE_LABEL: &[u8] = b"simple-relay/challenge/1";
+pub const CHALLENGE_LABEL: &str = "simple-relay/challenge/1";
 /// The passkey purpose a join is asserted for.
 pub const PURPOSE: &str = "machine-join";
 /// How long a challenge may be answered.
@@ -96,13 +97,14 @@ impl Card {
 }
 
 /// The card of the machine paired in `dir`, read from `mls.db`. Refused
-/// before a first pairing, and for a machine whose MLS key cannot sign.
+/// before a first pairing, and when the passkey it enrolled cannot be read.
+/// A machine paired by any build gives one: its MLS key signs through the
+/// endpoint (PASSKEY-5).
 pub fn card(dir: &Path) -> io::Result<Card> {
     let db = store::connect(dir)?;
     let row = db
         .query_row(
-            "SELECT p.name, p.key, p.group_id, p.mls_key, p.credential IS NOT NULL, s.seed
-             FROM pairing p LEFT JOIN signer s",
+            "SELECT name, key, group_id, mls_key, credential FROM pairing",
             [],
             |r| {
                 Ok((
@@ -110,32 +112,24 @@ pub fn card(dir: &Path) -> io::Result<Card> {
                     r.get::<_, String>(1)?,
                     r.get::<_, Vec<u8>>(2)?,
                     r.get::<_, Vec<u8>>(3)?,
-                    r.get::<_, bool>(4)?,
-                    r.get::<_, Option<[u8; 32]>>(5)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(storage)?;
     let refused = |why: &str| io::Error::new(io::ErrorKind::NotFound, why.to_owned());
-    let Some((name, key, group, mls_key, true, seed)) = row else {
+    let Some((name, key, group, mls_key, Some(credential))) = row else {
         return Err(refused("no device has paired with this machine yet"));
     };
+    if pairing::enrolled(&credential).is_none() {
+        return Err(refused(
+            "the passkey this machine enrolled cannot be read, so no device can join it",
+        ));
+    }
     let mls_key: [u8; 32] = mls_key
         .try_into()
         .map_err(|_| storage("the pairing's MLS key"))?;
-    let signs = seed.is_some_and(|seed| {
-        ed25519_dalek::SigningKey::from_bytes(&seed)
-            .verifying_key()
-            .to_bytes()
-            == mls_key
-    });
-    if !signs {
-        return Err(refused(
-            "this machine was paired by an earlier build: its MLS key cannot sign a challenge, \
-             so no further device can join it until it is paired again",
-        ));
-    }
     let key = crate::device_access::key_of(&key).ok_or_else(|| storage("the machine's key"))?;
     Ok(Card {
         key,
@@ -190,15 +184,16 @@ impl Challenge {
         body
     }
 
-    /// `"simple-relay/challenge/1" || 0x00 || u8 len || group || body`.
+    /// What the endpoint signs under `CHALLENGE_LABEL`: `u8 len || group || body`.
+    fn content(&self, group: &[u8]) -> Vec<u8> {
+        [&[group.len() as u8], group, &self.body()].concat()
+    }
+
+    /// `"simple-relay/challenge/1" || 0x00 || u8 len || group || body`: the
+    /// bytes the signature is over (`Endpoint::sign_labeled`'s
+    /// `label || 0x00 || content`), as PASSKEY-4 first signed them.
     pub fn signed(&self, group: &[u8]) -> Vec<u8> {
-        [
-            CHALLENGE_LABEL,
-            &[0, group.len() as u8],
-            group,
-            &self.body(),
-        ]
-        .concat()
+        [CHALLENGE_LABEL.as_bytes(), &[0], &self.content(group)].concat()
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -330,13 +325,6 @@ pub(crate) fn ask(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
     let Some((group, _, credential)) = paired(keep)? else {
         return Ok(());
     };
-    let Some(signer) = store::signer(keep)? else {
-        eprintln!(
-            "local-relay: a device asked to join, but this machine was paired by an earlier build \
-             and cannot sign its challenge: pair it again to add further devices"
-        );
-        return Ok(());
-    };
     let member = keep
         .endpoint()
         .members()
@@ -369,7 +357,12 @@ pub(crate) fn ask(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
         credential_id: held.credential_id,
         signature: [0; 64],
     };
-    challenge.signature = signer.sign(&challenge.signed(&group)).to_bytes();
+    // Signed with the machine's MLS key by the endpoint, under a label no
+    // MLS signature can carry (PASSKEY-5).
+    challenge.signature = keep
+        .endpoint()
+        .sign_labeled(CHALLENGE_LABEL, &challenge.content(&group))
+        .map_err(|e| io::Error::other(format!("MLS: {e}")))?;
     keep.post(&challenge.encode())
 }
 
@@ -454,6 +447,7 @@ mod tests {
         serve_device,
         testing::{Attached, Posted, inbox, machine, outbox},
     };
+    use ed25519_dalek::Signer as _;
     use futures::{StreamExt, future::BoxFuture, stream};
     use plexus_credentials::passkey::challenge;
     use plexus_mls::{
@@ -504,6 +498,7 @@ mod tests {
     /// A machine paired with its first device on `passkey()`, over the
     /// door that keeps what it posts.
     struct First {
+        dir: std::path::PathBuf,
         machine: Machine,
         attached: Attached,
         posted: Posted,
@@ -531,6 +526,7 @@ mod tests {
                 .unwrap();
             let card = card(dir).unwrap();
             First {
+                dir: dir.to_path_buf(),
                 machine,
                 attached,
                 posted,
@@ -538,6 +534,10 @@ mod tests {
                 card,
                 next: 2,
             }
+        }
+
+        fn dir(&self) -> &Path {
+            &self.dir
         }
 
         /// Deliver `bytes` at the next inbox offset.
@@ -863,10 +863,10 @@ mod tests {
         );
     }
 
-    /// A machine paired by an earlier build cannot sign: it gives no card
-    /// and answers no ask.
+    /// A machine whose kept passkey cannot be read (the earlier build's
+    /// directory as `test_group` writes it) gives no card and answers no ask.
     #[tokio::test]
-    async fn a_machine_paired_before_gives_no_card_and_answers_no_ask() {
+    async fn a_machine_with_no_readable_passkey_gives_no_card_and_answers_no_ask() {
         let dir = tempfile::tempdir().unwrap();
         let _pair = crate::test_group::Paired::new(dir.path(), "work", "machine", 1);
         let machine = machine(dir.path());
@@ -880,6 +880,123 @@ mod tests {
         assert_eq!(attached.keep(1, ask.encode()).await.unwrap(), 1);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(posted.lock().unwrap().is_empty());
+    }
+
+    /// A second device joins `first` with the card and a touch: the
+    /// challenge verifies against the card, the device is added, and both
+    /// open the next message. Answers the challenge.
+    async fn second_joins(first: &mut First) -> Challenge {
+        let card = card(first.dir()).unwrap();
+        assert_eq!(card, first.card);
+        let mut second = Endpoint::new(b"second device").unwrap();
+        let challenged = first.ask(&second, b"second device").await;
+        assert!(challenged.verify(&card.mls_key, &card.group));
+        let join = join_record(&card, &challenged, &mut second, &mut passkey(), PURPOSE);
+        first.deliver(join).await;
+        let [commit, welcome] = <[Vec<u8>; 2]>::try_from(outbox(&first.posted, 2).await).unwrap();
+        second
+            .join_destination(&card.group, store::HOST, &card.mls_key, &welcome)
+            .unwrap();
+        first.device.apply_commit(&commit).unwrap();
+        let after = first.device.seal(b"after").unwrap();
+        first.device.acknowledge(&after).unwrap();
+        first.deliver(after).await;
+        let echoed = outbox(&first.posted, 1).await.remove(0);
+        assert_eq!(first.device.open(&echoed).unwrap(), b"after");
+        assert_eq!(second.open(&echoed).unwrap(), b"after");
+        assert_eq!(first.members(), 3);
+        challenged
+    }
+
+    /// PASSKEY-5 › *a machine paired before*: a machine an earlier build
+    /// paired (its MLS key made by the endpoint, no seed kept, its passkey
+    /// kept as webauthn-rs-core's `Credential`), upgraded, gives its card
+    /// and admits a second device on a touch, with no pairing again.
+    #[tokio::test]
+    async fn a_machine_paired_before_passkey_4_admits_a_second_device() {
+        use webauthn_rs_core::proto::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = First::new(dir.path()).await;
+        let db = store::connect(dir.path()).unwrap();
+        let kept: Vec<u8> = db
+            .query_row("SELECT credential FROM pairing", [], |r| r.get(0))
+            .unwrap();
+        let held = pairing::enrolled(&kept).unwrap();
+        let cose: serde_cbor_2::Value = serde_cbor_2::from_slice(&held.public_key).unwrap();
+        let earlier = Credential {
+            cred_id: held.credential_id.clone().into(),
+            cred: COSEKey::try_from(&cose).unwrap(),
+            counter: held.sign_count,
+            transports: None,
+            user_verified: true,
+            backup_eligible: false,
+            backup_state: false,
+            registration_policy: UserVerificationPolicy::Required,
+            extensions: RegisteredExtensions::none(),
+            attestation: ParsedAttestation {
+                data: ParsedAttestationData::None,
+                metadata: AttestationMetadata::None,
+            },
+            attestation_format: AttestationFormat::None,
+        };
+        db.execute(
+            "UPDATE pairing SET credential=?1",
+            [serde_json::to_vec(&earlier).unwrap()],
+        )
+        .unwrap();
+        let no_seed: bool = db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='signer')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(no_seed, "a seed kept for the MLS key");
+        drop(db);
+        second_joins(&mut first).await;
+        // The passkey is kept as PASSKEY-2's `Enrolled` from now on.
+        let db = store::connect(dir.path()).unwrap();
+        let kept: Vec<u8> = db
+            .query_row("SELECT credential FROM pairing", [], |r| r.get(0))
+            .unwrap();
+        assert!(serde_json::from_slice::<plexus_credentials::passkey::Enrolled>(&kept).is_ok());
+    }
+
+    /// A machine PASSKEY-4's build paired, its MLS key made from a seed it
+    /// kept: the seed goes at the next start, the key stays, and the
+    /// challenge's signature is the very one that build made from the seed,
+    /// so a page built then checks it as before.
+    #[tokio::test]
+    async fn a_machine_paired_on_a_kept_seed_keeps_its_key_and_forgets_the_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = [42; 32];
+        let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        drop(State::create(dir.path(), &Endpoint::with_key(store::HOST, &seed).unwrap()).unwrap());
+        let db = store::connect(dir.path()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE signer (singleton INTEGER PRIMARY KEY CHECK(singleton=1), seed BLOB NOT NULL)",
+        )
+        .unwrap();
+        db.execute("INSERT INTO signer VALUES(1, ?1)", [&seed[..]])
+            .unwrap();
+        drop(db);
+        let mut first = First::new(dir.path()).await;
+        assert_eq!(first.card.mls_key, public);
+        let gone: bool = store::connect(dir.path())
+            .unwrap()
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='signer')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(gone, "the seed is still kept");
+        let challenged = second_joins(&mut first).await;
+        let before = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .sign(&challenged.signed(&first.card.group));
+        assert_eq!(challenged.signature, before.to_bytes());
     }
 
     // Two devices served at once, through a relay double that holds the two
