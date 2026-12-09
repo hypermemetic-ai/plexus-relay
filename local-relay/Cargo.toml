@@ -25,8 +25,12 @@ hkdf = "0.12"
 plexus-locus = { path = "../../locus" }
 p256 = { version = "0.13", features = ["pkcs8"] }
 plexus-rpc = { path = "../../plexus", features = ["tls"] }
-plexus-mls-endpoint = { path = "../../../plexus-transport-RELAY-4/crates/plexus-transport-mls/endpoint" }
-plexus-transport-mls = { path = "../../../plexus-transport-RELAY-4/crates/plexus-transport-mls" }
+# The sealed channel (LTRANSPORT-11): the group, its cursor, the queue and the
+# serving role. Until LTRANSPORT-14 these are paths, and the endpoint is the
+# one plexus-mls is built on, so the graph holds one.
+plexus-mls = { path = "../../plexus/mls" }
+plexus-mls-endpoint = { path = "../../../plexus-transport-LTRANSPORT-9/crates/plexus-transport-mls/endpoint" }
+plexus-transport-mls = { path = "../../../plexus-transport-LTRANSPORT-9/crates/plexus-transport-mls" }
 rustix = { version = "1", features = ["termios"] }
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }

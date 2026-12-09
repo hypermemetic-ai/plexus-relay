@@ -1,8 +1,48 @@
 // Transport recovery tests start at an already-paired admission. The enrollment
 // tests exercise the ceremony independently, including validation of its proof.
+//
+// The directory is written as the build before plexus-mls left it (RELAY-5 to
+// RELAY-12): `local.db`, its group in `pairing.state`, no `device_pin`. The
+// daemon imports it at its first start, so every test that starts from here
+// also checks that a device paired before connects with no pairing again.
+#![allow(dead_code)]
 use plexus_mls_endpoint::Endpoint;
 use rusqlite::{Connection, params};
 use std::path::Path;
+
+/// The earlier build's `local.db` schema, as it created it.
+pub const LEGACY_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS identity (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+        relay TEXT NOT NULL, key TEXT NOT NULL, user TEXT NOT NULL, destination TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS cursors (admission INTEGER PRIMARY KEY, offset INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS entries (
+        admission INTEGER NOT NULL, offset INTEGER NOT NULL, sealed BLOB NOT NULL,
+        PRIMARY KEY(admission, offset)
+    );
+    CREATE TABLE IF NOT EXISTS gaps (
+        admission INTEGER NOT NULL, missing_from INTEGER NOT NULL, first INTEGER NOT NULL,
+        PRIMARY KEY(admission, missing_from)
+    );
+    CREATE TABLE IF NOT EXISTS pairing (
+        id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, key TEXT NOT NULL,
+        origin TEXT NOT NULL, group_id BLOB NOT NULL, state BLOB NOT NULL,
+        secret BLOB, expires INTEGER NOT NULL, credential BLOB, admission INTEGER
+    );
+    CREATE TABLE IF NOT EXISTS device_pin (
+        admission INTEGER PRIMARY KEY, identity BLOB NOT NULL, signing_key BLOB NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS device_policy (
+        admission INTEGER PRIMARY KEY, watch_only INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS live_channel (
+        admission INTEGER PRIMARY KEY, session BLOB NOT NULL, ended BLOB
+    );
+    CREATE TABLE IF NOT EXISTS replies (
+        admission INTEGER NOT NULL, offset INTEGER NOT NULL, sealed BLOB NOT NULL,
+        PRIMARY KEY(admission, offset)
+    );";
 
 pub struct Paired {
     pub device: Endpoint,
@@ -12,14 +52,11 @@ pub struct Paired {
 
 impl Paired {
     pub fn new(dir: &Path, name: &str, key: &str, admission: u64) -> Self {
-        local_relay::pairing::issue(dir, name, key, "http://localhost:43117").unwrap();
+        std::fs::create_dir_all(dir).unwrap();
         let db = Connection::open(dir.join("local.db")).unwrap();
-        let (state, group): (Vec<u8>, Vec<u8>) = db
-            .query_row("SELECT state, group_id FROM pairing", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        let mut host = Endpoint::restore(&state).unwrap();
+        db.execute_batch(LEGACY_SCHEMA).unwrap();
+        let group = b"a group an earlier build paired".to_vec();
+        let mut host = Endpoint::new(b"relay").unwrap();
         let mut device = Endpoint::new(b"test device").unwrap();
         let welcome = host
             .invite_destination(
@@ -35,8 +72,9 @@ impl Paired {
         host.acknowledge(&welcome).unwrap();
         let host_reader = host.snapshot().unwrap();
         db.execute(
-            "UPDATE pairing SET state=?1, admission=?2, credential=x'01', secret=NULL",
-            params![host_reader, admission],
+            "INSERT INTO pairing(id,name,key,origin,group_id,state,secret,expires,credential,admission)
+             VALUES(1,?1,?2,'http://localhost:43117',?3,?4,NULL,0,x'01',?5)",
+            params![name, key, group, host_reader, admission],
         )
         .unwrap();
         Self {
@@ -63,4 +101,28 @@ impl Paired {
             .map(|(off, sealed)| (off, reader.open_at(&sealed, off).unwrap()))
             .collect()
     }
+}
+
+/// The last inbox offset the daemon kept (0 before its group is opened).
+pub fn position(dir: &Path) -> u64 {
+    let Ok(db) = Connection::open_with_flags(
+        dir.join("mls.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return 0;
+    };
+    db.query_row("SELECT position FROM mls", [], |r| r.get(0))
+        .unwrap_or(0)
+}
+
+/// What waits in the daemon's queue to be posted, in order.
+pub fn queued(dir: &Path) -> Vec<Vec<u8>> {
+    let db = Connection::open(dir.join("mls.db")).unwrap();
+    let mut rows = db
+        .prepare("SELECT bytes FROM outgoing ORDER BY seq")
+        .unwrap();
+    rows.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
 }

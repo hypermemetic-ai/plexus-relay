@@ -2058,14 +2058,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "plexus-mls"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "futures",
+ "getrandom 0.3.4",
+ "plexus-mls-endpoint",
+ "plexus-relay",
+ "plexus-rpc",
+ "plexus-transport-mls",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "plexus-mls-endpoint"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "ed25519-dalek",
  "getrandom 0.2.17",
  "openmls",
  "openmls_basic_credential",
  "openmls_rust_crypto",
+ "openmls_traits",
  "plexus-transport-mls",
  "rusqlite",
  "serde",
@@ -2121,6 +2140,7 @@ dependencies = [
  "hkdf 0.12.4",
  "p256",
  "plexus-locus",
+ "plexus-mls",
  "plexus-mls-endpoint",
  "plexus-relay",
  "plexus-rpc",

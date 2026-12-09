@@ -1,4 +1,7 @@
-//! A machine serves SimpleInbox to the relay and local activations to its paired device.
+//! A machine serves SimpleInbox to the relay and local activations to its
+//! paired devices. The sealed channel is plexus-mls's `Machine`: this daemon
+//! attaches it to the relay's door, serves each device session it accepts
+//! as that device's key, and keeps pairing and device policy beside its group.
 mod device_access;
 pub use device_access::devices;
 #[cfg(test)]
@@ -9,27 +12,63 @@ mod store;
 #[path = "../tests/support/paired.rs"]
 mod test_group;
 
-use std::{io, path::Path, sync::Arc, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
-use futures::future::LocalBoxFuture;
+use futures::future::{BoxFuture, LocalBoxFuture};
 use plexus::peer::{self, Side};
 use plexus::tls::{Dial, Identity};
-use plexus::{Bytes, Caller, PeerInterface, Server};
+use plexus::{Bytes, Caller, Link, PeerInterface, Server};
+use plexus_mls::{Machine, OPEN_WAIT, State, rusqlite::Connection};
 use simple_relay::door::{RPC_TIMEOUT, door_interface, relay_door::RelayDoor};
 use simple_relay::simple_inbox::{self, InboxError, LocalInbox, SimpleInbox};
-use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
-
-use store::Store;
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
 pub struct LocalRelay {
+    dir: PathBuf,
     dial: Dial,
-    store: Arc<Store>,
     home: String,
     expects: String,
+    /// The relay, this machine's TLS key, the person and the destination.
+    identity: [String; 4],
+    group: Arc<Group>,
     locus: locus::locus::Locus,
+}
+
+/// The paired group, once the directory holds one: the machine, and a
+/// connection of its own to `mls.db` for the daemon's reads.
+#[derive(Default)]
+pub(crate) struct Group(Mutex<Option<(Machine, Connection)>>);
+
+impl Group {
+    fn machine(&self) -> Option<Machine> {
+        self.lock().as_ref().map(|(machine, _)| machine.clone())
+    }
+
+    /// `None` while nothing is paired.
+    pub(crate) fn read<T>(
+        &self,
+        query: impl FnOnce(&Connection) -> plexus_mls::rusqlite::Result<T>,
+    ) -> Option<plexus_mls::rusqlite::Result<T>> {
+        self.lock().as_ref().map(|(_, db)| query(db))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Machine, Connection)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The serving end over a directory's group, with this daemon's part of its
+/// inbox (pairing and the text API).
+pub(crate) fn machine_of(state: State) -> io::Result<Machine> {
+    Machine::new(state.with_entries(pairing::Pairing))
 }
 
 impl LocalRelay {
@@ -47,29 +86,45 @@ impl LocalRelay {
                 "expected a person and an addressable destination name",
             ));
         }
-        Ok(Self {
+        let relay = Self {
+            dir: dir.to_owned(),
             dial,
-            store: Arc::new(Store::open(
-                dir,
-                relay_key,
-                me.principal(),
-                user,
-                destination,
-            )?),
             home: relay_key.into(),
             expects: door_interface(user, destination),
+            identity: [relay_key, me.principal(), user, destination].map(str::to_owned),
+            group: Arc::default(),
             locus: locus::locus::Locus::new(
                 Box::new(locus::terminal::pty::Pty),
                 locus::Programs::load(&dir.join("locus.json"))?,
             ),
-        })
+        };
+        relay.paired()?;
+        Ok(relay)
+    }
+
+    /// The directory's group, held from the first time there is one: kept
+    /// in `mls.db`, or imported once from an earlier build's `local.db`.
+    /// `None` until `relay pair` has made one.
+    fn paired(&self) -> io::Result<Option<Machine>> {
+        if let Some(machine) = self.group.machine() {
+            return Ok(Some(machine));
+        }
+        let Some(state) = store::open(&self.dir, OPEN_WAIT, false)? else {
+            return Ok(None);
+        };
+        let [relay, key, user, destination] = &self.identity;
+        store::check_identity(&state, relay, key, user, destination)?;
+        let db = store::connect(&self.dir)?;
+        let machine = machine_of(state)?;
+        *self.group.lock() = Some((machine.clone(), db));
+        Ok(Some(machine))
     }
 
     /// The machine-key listener and sealed sessions share the same PTYs.
     pub fn owner_server(&self) -> Arc<Server> {
         let mut server = Server::new();
         devices::serve(
-            devices::Devices::new(self.store.clone()),
+            devices::Devices::new(self.group.clone()),
             &mut server,
             "devices",
         );
@@ -82,23 +137,21 @@ impl LocalRelay {
         Arc::new(server)
     }
 
-    /// Serve the door session and carry local calls while it stays connected.
+    /// Serve the door session, and every device session the machine accepts
+    /// while it stays connected. With nothing paired the door is still
+    /// dialed (so a refusal is seen), then the session ends.
     pub async fn session(&self, url: &str) -> io::Result<()> {
-        let mut removed = self.store.removed.subscribe();
-        let (active, changes) = watch::channel(None);
-        let (delivered, packets) = mpsc::unbounded_channel();
+        let machine = self.paired()?;
+        let door = Arc::new(OnceLock::new());
+        let mut attachment = machine
+            .as_ref()
+            .map(|machine| machine.attach(DoorPost(door.clone())));
         let shake = async {
             let (channel, key) = self.dial.connect(url).await?;
             let mut inbox = Server::new();
+            let local = Inbox(machine.clone().zip(attachment.as_ref().map(|a| a.inbox())));
             simple_inbox::serve(
-                SimpleInbox::new(
-                    self.home.clone(),
-                    Receiver {
-                        store: self.store.clone(),
-                        active,
-                        delivered,
-                    },
-                ),
+                SimpleInbox::new(self.home.clone(), local.with(&self.group)),
                 &mut inbox,
                 SimpleInbox::NAMESPACE,
             );
@@ -111,41 +164,44 @@ impl LocalRelay {
             )
             .await
         };
-        let (conn, peer) = timeout(HANDSHAKE, shake).await??;
-        tokio::select! {
-            // A committed removal ends every call, including an idle watcher.
-            // Reconnect to deliver the durable membership commit.
-            biased;
-            _ = removed.changed() => Ok(()),
-            result = peer => result,
-            result = self.post_pending(changes, RelayDoor::client(conn.clone())) => result,
-            result = channel::serve(&self.store, &self.locus, packets, RelayDoor::client(conn)) => result,
+        let (conn, driver) = timeout(HANDSHAKE, shake).await??;
+        let (Some(machine), Some(attachment)) = (machine, attachment.as_mut()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "{} holds no pairing: run `relay pair --name NAME` first",
+                    self.dir.display()
+                ),
+            ));
+        };
+        let _ = door.set(RelayDoor::client(conn));
+        tokio::pin!(driver);
+        // Each device session lives no longer than the door session.
+        let mut served = JoinSet::new();
+        loop {
+            tokio::select! {
+                result = &mut driver => return result,
+                result = attachment.closed() => return result,
+                link = machine.accept() => self.serve(link?, &mut served),
+                Some(_) = served.join_next(), if !served.is_empty() => {}
+            }
         }
     }
 
-    async fn post_pending(
-        &self,
-        mut changes: watch::Receiver<Option<u64>>,
-        door: <RelayDoor as PeerInterface>::Client,
-    ) -> io::Result<()> {
-        loop {
-            let posting = self.store.posting.read().await;
-            let admission = *changes.borrow_and_update();
-            if let Some(admission) = admission
-                && let Some((offset, sealed)) =
-                    self.store.pending(admission).map_err(io::Error::other)?
-            {
-                timeout(RPC_TIMEOUT, door.post(sealed))
-                    .await?
-                    .map_err(io::Error::other)?;
-                self.store
-                    .echoed(admission, offset)
-                    .map_err(io::Error::other)?;
-                continue;
-            }
-            drop(posting);
-            changes.changed().await.map_err(io::Error::other)?;
+    /// A device's session, served as its key, with locus's writes gated on
+    /// that device's permission. A member with no device row has no session.
+    fn serve(&self, link: Link, served: &mut JoinSet<io::Result<()>>) {
+        let principal = link.principal;
+        if device_access::writable(&self.group, &principal).is_none() {
+            return;
         }
+        let group = self.group.clone();
+        let device = principal.clone();
+        let server = paired_server(
+            self.locus
+                .with_write_access(move || device_access::writable(&group, &device) == Some(true)),
+        );
+        served.spawn(server.serve_as(link.channel, Caller::new(principal)));
     }
 
     /// Dial again after loss or refusal. A stable connection resets the backoff.
@@ -166,75 +222,158 @@ impl LocalRelay {
     }
 }
 
-/// This instance belongs to one connection. Its first position call selects
-/// the admission's log; a forgotten admission can never feed a new one's Echo.
-struct Receiver {
-    store: Arc<Store>,
-    active: watch::Sender<Option<u64>>,
-    delivered: mpsc::UnboundedSender<channel::Delivery>,
-}
+/// The door's client, once the handshake has made it: the machine posts
+/// every record and queued entry through it.
+struct DoorPost(Arc<OnceLock<<RelayDoor as PeerInterface>::Client>>);
 
-impl Receiver {
-    fn admission(&self) -> Result<u64, InboxError> {
-        self.active.borrow().ok_or(InboxError::Forbidden)
-    }
-}
-
-fn storage_error(error: rusqlite::Error) -> InboxError {
-    eprintln!("local-relay: local.db: {error}");
-    InboxError::CouldNotKeep
-}
-
-impl LocalInbox for Receiver {
-    fn position(&self, admission: u64) -> Result<u64, InboxError> {
-        if self.active.borrow().is_some_and(|id| admission != id) {
-            return Err(InboxError::Forbidden);
-        }
-        let offset = self.store.position(admission).map_err(storage_error)?;
-        if self.active.borrow().is_none() {
-            self.delivered
-                .send(channel::Delivery::Reset(admission))
-                .map_err(|_| InboxError::CouldNotKeep)?;
-            self.active.send_replace(Some(admission));
-        }
-        Ok(offset)
-    }
-
-    fn keep(&self, offset: u64, sealed: Bytes) -> LocalBoxFuture<'_, Result<u64, InboxError>> {
+impl plexus_mls::Door for DoorPost {
+    fn post(&self, sealed: Vec<u8>) -> BoxFuture<'_, io::Result<u64>> {
         Box::pin(async move {
-            let admission = self.admission()?;
-            let packet = self
-                .store
-                .receive(admission, offset, &sealed)
-                .map_err(storage_error)?
-                .ok_or(InboxError::UnexpectedOffset)?;
-            self.active.send_replace(Some(admission));
-            if let Some(packet) = packet {
-                self.delivered
-                    .send(channel::Delivery::Kept(offset, packet))
-                    .map_err(|_| InboxError::CouldNotKeep)?;
-            }
-            Ok(offset)
+            let door = self
+                .0
+                .get()
+                .ok_or_else(|| io::Error::other("the door is not open"))?;
+            timeout(RPC_TIMEOUT, door.post(sealed))
+                .await?
+                .map_err(io::Error::other)
         })
+    }
+}
+
+/// The machine's inbox on one connection, which also says (and keeps) the
+/// entries the relay no longer holds. `None` with nothing paired.
+struct Inbox(Option<(Machine, plexus_mls::Inbox)>);
+
+struct Gaps {
+    inbox: Inbox,
+    group: Arc<Group>,
+}
+
+impl Inbox {
+    fn with(self, group: &Arc<Group>) -> Gaps {
+        Gaps {
+            inbox: self,
+            group: group.clone(),
+        }
+    }
+}
+
+impl LocalInbox for Gaps {
+    fn position(&self, admission: u64) -> Result<u64, InboxError> {
+        match &self.inbox.0 {
+            Some((_, inbox)) => inbox.position(admission),
+            None => Err(InboxError::Forbidden),
+        }
     }
 
     fn gap(&self, first: u64) -> Result<u64, InboxError> {
-        let admission = self.admission()?;
-        let offset = self
-            .store
-            .gap(admission, first)
-            .map_err(storage_error)?
-            .ok_or(InboxError::UnexpectedOffset)?;
-        self.delivered
-            .send(channel::Delivery::Reset(admission))
-            .map_err(|_| InboxError::CouldNotKeep)?;
-        Ok(offset)
+        let Some((machine, inbox)) = &self.inbox.0 else {
+            return Err(InboxError::Forbidden);
+        };
+        let before = machine.state().position().map_err(|e| {
+            eprintln!("local-relay: {e}");
+            InboxError::CouldNotKeep
+        })?;
+        let last_lost = inbox.gap(first)?;
+        if last_lost > before {
+            eprintln!(
+                "local-relay: inbox offsets {} through {last_lost} expired before delivery; first available is {first}",
+                before + 1
+            );
+            let kept = self.group.read(|db| {
+                db.execute(
+                    "INSERT OR IGNORE INTO gaps(missing_from,first) VALUES(?1,?2)",
+                    [before + 1, first],
+                )
+            });
+            if let Some(Err(e)) = kept {
+                eprintln!("local-relay: mls.db: {e}");
+            }
+        }
+        Ok(last_lost)
+    }
+
+    fn keep(&self, offset: u64, sealed: Bytes) -> LocalBoxFuture<'_, Result<u64, InboxError>> {
+        match &self.inbox.0 {
+            Some((_, inbox)) => inbox.keep(offset, sealed),
+            None => Box::pin(async { Err(InboxError::Forbidden) }),
+        }
     }
 }
 
 mod echo_activation;
 pub use echo_activation::{echo, echo_server, paired_server};
-mod channel;
+
+#[cfg(test)]
+pub(crate) mod testing {
+    //! The daemon's machine over a directory, attached to a door that keeps
+    //! what it posts, for tests of what the daemon keeps and answers.
+    use super::*;
+    use std::sync::Mutex;
+
+    pub type Posted = Arc<Mutex<Vec<Vec<u8>>>>;
+
+    struct Keeps(Posted);
+
+    impl plexus_mls::Door for Keeps {
+        fn post(&self, sealed: Vec<u8>) -> BoxFuture<'_, io::Result<u64>> {
+            let mut posted = self.0.lock().unwrap();
+            posted.push(sealed);
+            let offset = posted.len() as u64;
+            Box::pin(async move { Ok(offset) })
+        }
+    }
+
+    pub fn machine(dir: &Path) -> Machine {
+        machine_of(
+            store::open(dir, OPEN_WAIT, false)
+                .unwrap()
+                .expect("a group"),
+        )
+        .unwrap()
+    }
+
+    pub struct Attached {
+        pub inbox: plexus_mls::Inbox,
+        _attachment: plexus_mls::Attachment,
+    }
+
+    impl Attached {
+        pub async fn keep(&self, offset: u64, sealed: Vec<u8>) -> Result<u64, InboxError> {
+            self.inbox.keep(offset, sealed).await
+        }
+    }
+
+    /// Attached, and the relay's first `position` asked (admission 1).
+    pub fn inbox(machine: &Machine) -> (Attached, Posted) {
+        let posted = Posted::default();
+        let attachment = machine.attach(Keeps(posted.clone()));
+        let inbox = attachment.inbox();
+        inbox.position(1).unwrap();
+        let attached = Attached {
+            inbox,
+            _attachment: attachment,
+        };
+        (attached, posted)
+    }
+
+    /// The next `count` posts, in order, taken off.
+    pub async fn outbox(posted: &Posted, count: usize) -> Vec<Vec<u8>> {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                {
+                    let mut posted = posted.lock().unwrap();
+                    if posted.len() >= count {
+                        return posted.drain(..count).collect();
+                    }
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("posted")
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -244,7 +383,7 @@ mod tests {
     use simple_relay::store::{Direction, RelayStore};
     use tokio::net::TcpListener;
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_lost_post_answer_is_retried_after_reopening_without_a_second_outbox_entry() {
         // RelayStore resolves PLEXUS_DATA process-wide. Isolate the fixture
         // even when the test runner has a real data directory configured.
@@ -300,7 +439,6 @@ mod tests {
                 let local =
                     LocalRelay::open(dir.path(), &machine, home.principal(), user, "laptop")
                         .unwrap();
-                let local_store = local.store.clone();
                 let url = url.clone();
                 let running = tokio::spawn(async move { local.session(&url).await });
                 let (wire, peer) = listen.accept(tcp.accept().await.unwrap().0).await.unwrap();
@@ -328,10 +466,11 @@ mod tests {
                     group.read(false, vec![(1, posted.clone())]),
                     [(1, vec![0xff, 0])]
                 );
+                let queued = || crate::test_group::queued(dir.path());
                 if lose_answer {
-                    assert_eq!(local_store.pending(id as u64).unwrap(), Some((1, posted)));
+                    assert_eq!(queued(), [posted]);
                 } else {
-                    while local_store.pending(id as u64).unwrap().is_some() {
+                    while !queued().is_empty() {
                         tokio::task::yield_now().await;
                     }
                 }

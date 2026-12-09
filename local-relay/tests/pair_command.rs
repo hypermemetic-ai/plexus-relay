@@ -48,7 +48,7 @@ fn pair_command_prints_one_invitation_and_rotates_only_its_secret() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        for file in ["local.db", "relay.key"] {
+        for file in ["mls.db", "relay.key"] {
             let mode = dir
                 .path()
                 .join(file)

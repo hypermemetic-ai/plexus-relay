@@ -1,302 +1,449 @@
-//! The receive cursor and Echo's pending writes survive either process restarting.
-use rusqlite::{Connection, OptionalExtension, Result, TransactionBehavior, params};
-use std::fs::{DirBuilder, OpenOptions};
-#[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+//! The daemon's own tables, kept in `mls.db` beside plexus-mls's group, cursor
+//! and queue, so that an enrolment, a device's row and the offset that carried
+//! them commit together (`plexus_mls::Keep::transaction`).
+//!
+//! A data directory an earlier build paired holds `local.db` instead: its
+//! group, cursor and pending posts are imported once, at the first start
+//! (`State::import`), and its devices are read by their keys from the group's
+//! roster. Then `local.db` is marked moved and its copy of the group's keys
+//! is erased: restored again (by deleting `mls.db`, or by the earlier build),
+//! that stale state would seal with ratchet secrets already used.
+use plexus_mls::{
+    Keep, State,
+    endpoint::Endpoint,
+    rusqlite::{self, Connection, OpenFlags, OptionalExtension, params},
+};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-pub(crate) fn open_db(dir: &Path) -> std::io::Result<Connection> {
-    let mut dirs = DirBuilder::new();
-    dirs.recursive(true);
-    #[cfg(unix)]
-    dirs.mode(0o700);
-    dirs.create(dir)?;
-    let file = dir.join("local.db");
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let db_file = options.open(&file)?;
-    // RELAY-3 files may have been created with a permissive umask.
-    #[cfg(unix)]
-    db_file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    drop(db_file);
-    let db = Connection::open(file).map_err(std::io::Error::other)?;
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;")
-        .map_err(std::io::Error::other)?;
+/// The identity a fresh group's machine leaf carries.
+pub(crate) const HOST: &[u8] = b"relay";
+const FILE: &str = "mls.db";
+const LEGACY: &str = "local.db";
+
+pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(
         "
         CREATE TABLE IF NOT EXISTS identity (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             relay TEXT NOT NULL, key TEXT NOT NULL, user TEXT NOT NULL, destination TEXT NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS cursors (admission INTEGER PRIMARY KEY, offset INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS entries (
-            admission INTEGER NOT NULL, offset INTEGER NOT NULL, sealed BLOB NOT NULL,
-            PRIMARY KEY(admission, offset)
+        CREATE TABLE IF NOT EXISTS pairing (
+            id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, key TEXT NOT NULL,
+            origin TEXT NOT NULL, group_id BLOB NOT NULL, mls_key BLOB NOT NULL,
+            secret BLOB, expires INTEGER NOT NULL, credential BLOB
         );
-        CREATE TABLE IF NOT EXISTS gaps (
-            admission INTEGER NOT NULL, missing_from INTEGER NOT NULL, first INTEGER NOT NULL,
-            PRIMARY KEY(admission, missing_from)
-        );",
+        CREATE TABLE IF NOT EXISTS devices (
+            principal TEXT PRIMARY KEY, identity BLOB NOT NULL, watch_only INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS gaps (missing_from INTEGER PRIMARY KEY, first INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS imported (singleton INTEGER PRIMARY KEY CHECK(singleton=1), at INTEGER NOT NULL);",
     )
-    .map_err(std::io::Error::other)?;
-    crate::pairing::schema(&db).map_err(std::io::Error::other)?;
+}
+
+pub(crate) fn storage(error: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("{FILE}: {error}"))
+}
+
+pub(crate) fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `mls.db` as a second connection: the daemon's reads, and an invitation
+/// written while another process holds the group.
+pub(crate) fn connect(dir: &Path) -> io::Result<Connection> {
+    let db = Connection::open_with_flags(
+        dir.join(FILE),
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(storage)?;
+    schema(&db).map_err(storage)?;
     Ok(db)
 }
 
-pub(crate) struct Store {
-    conn: Mutex<Connection>,
-    // Finish any post made in the old epoch before confirming removal.
-    pub(crate) posting: tokio::sync::RwLock<()>,
-    pub(crate) removed: tokio::sync::watch::Sender<()>,
+/// This directory's group: kept in `mls.db`, else imported from an earlier
+/// build's `local.db`, else (with `create`) a fresh machine with no group yet,
+/// else `None`. `TimedOut` when another process holds it past `wait`.
+pub(crate) fn open(dir: &Path, wait: Duration, create: bool) -> io::Result<Option<State>> {
+    let state = match State::open_within(dir, wait) {
+        Ok(state) => state,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match legacy_group(dir)? {
+            Some((snapshot, admission, position)) => {
+                match State::import(dir, &snapshot, admission, position) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        State::open_within(dir, wait)?
+                    }
+                    imported => imported?,
+                }
+            }
+            None if create => {
+                let fresh =
+                    Endpoint::new(HOST).map_err(|e| io::Error::other(format!("MLS: {e}")))?;
+                match State::create(dir, &fresh) {
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        State::open_within(dir, wait)?
+                    }
+                    created => created?,
+                }
+            }
+            None => return Ok(None),
+        },
+        Err(e) => return Err(e),
+    };
+    state.with(|keep| {
+        schema(keep.transaction()).map_err(storage)?;
+        upgrade(keep, dir)
+    })?;
+    retire_legacy(dir)?;
+    Ok(Some(state))
 }
 
-impl Store {
-    pub fn open(
-        dir: &Path,
-        relay: &str,
-        key: &str,
-        user: &str,
-        destination: &str,
-    ) -> std::io::Result<Self> {
-        let mut db = open_db(dir)?;
-        let tx = db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(std::io::Error::other)?;
+/// After the import has committed: `local.db` is marked moved, so it is
+/// never imported again, and its group state is erased.
+fn retire_legacy(dir: &Path) -> io::Result<()> {
+    let Some(db) = legacy(dir)? else {
+        return Ok(());
+    };
+    db.execute_batch(
+        "PRAGMA secure_delete=ON;
+         BEGIN IMMEDIATE;
+         CREATE TABLE moved (at INTEGER NOT NULL, place TEXT NOT NULL);
+         INSERT INTO moved VALUES(unixepoch(), 'mls.db');
+         UPDATE pairing SET state=x'';
+         COMMIT;",
+    )
+    .map_err(old)
+}
+
+/// The directory belongs to one relay, machine key, person and destination.
+pub(crate) fn check_identity(
+    state: &State,
+    relay: &str,
+    key: &str,
+    user: &str,
+    destination: &str,
+) -> io::Result<()> {
+    let matches = state.with(|keep| {
+        let tx = keep.transaction();
         tx.execute(
             "INSERT INTO identity VALUES(1, ?1, ?2, ?3, ?4) ON CONFLICT(singleton) DO NOTHING",
             params![relay, key, user, destination],
         )
-        .map_err(std::io::Error::other)?;
-        let matches = tx
-            .query_row(
-                "SELECT relay=?1 AND key=?2 AND user=?3 AND destination=?4
+        .map_err(storage)?;
+        tx.query_row(
+            "SELECT relay=?1 AND key=?2 AND user=?3 AND destination=?4
              AND NOT EXISTS(SELECT 1 FROM pairing WHERE key!=?2 OR name!=?4)
              FROM identity WHERE singleton=1",
-                params![relay, key, user, destination],
+            params![relay, key, user, destination],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(storage)
+    })?;
+    if !matches {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "this data directory belongs to another relay, key, person or destination",
+        ));
+    }
+    Ok(())
+}
+
+fn legacy(dir: &Path) -> io::Result<Option<Connection>> {
+    let file = dir.join(LEGACY);
+    if !file.exists() {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| io::Error::other(format!("{LEGACY}: {e}")))?;
+    // An earlier build's, and not yet moved.
+    let paired: bool = db
+        .query_row(
+            "SELECT count(*)=2 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='moved')
+             FROM sqlite_schema WHERE type='table' AND name IN ('pairing','cursors')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| io::Error::other(format!("{LEGACY}: {e}")))?;
+    Ok(paired.then_some(db))
+}
+
+fn old(error: rusqlite::Error) -> io::Error {
+    io::Error::other(format!("{LEGACY}: {error}"))
+}
+
+/// The admission an earlier build served last: its pairing's, or (after a
+/// removal cleared that) the latest it kept a cursor for.
+fn legacy_admission(db: &Connection) -> rusqlite::Result<Option<u64>> {
+    db.query_row(
+        "SELECT coalesce((SELECT admission FROM pairing), (SELECT max(admission) FROM cursors))",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// An earlier build's group, its relay admission and the last offset it kept.
+/// A group's snapshot, its relay admission, and the last offset kept.
+type Legacy = (Vec<u8>, Option<u64>, u64);
+
+fn legacy_group(dir: &Path) -> io::Result<Option<Legacy>> {
+    let Some(db) = legacy(dir)? else {
+        return Ok(None);
+    };
+    let Some(snapshot) = db
+        .query_row("SELECT state FROM pairing", [], |r| r.get::<_, Vec<u8>>(0))
+        .optional()
+        .map_err(old)?
+    else {
+        return Ok(None);
+    };
+    let admission = legacy_admission(&db).map_err(old)?;
+    let position = match admission {
+        Some(a) => db
+            .query_row("SELECT offset FROM cursors WHERE admission=?1", [a], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(old)?
+            .unwrap_or(0),
+        None => 0,
+    };
+    Ok(Some((snapshot, admission, position)))
+}
+
+/// Once, in the transaction that marks it done: an earlier build's identity,
+/// invitation, devices and pending posts, read from `local.db`.
+///
+/// A device that build stored as `mls:<identity>` is found in the group's
+/// roster (its pinned key, or, for a pairing too old to have pinned one, the
+/// one leaf that is not the machine's) and keeps its permission. What waited
+/// to be posted (a reply, a removal's commit, a session's end) is queued in
+/// the order it would have gone.
+fn upgrade(keep: &mut Keep<'_>, dir: &Path) -> io::Result<()> {
+    let done: bool = keep
+        .transaction()
+        .query_row("SELECT EXISTS(SELECT 1 FROM imported)", [], |r| r.get(0))
+        .map_err(storage)?;
+    if done {
+        return Ok(());
+    }
+    if let Some(db) = legacy(dir)? {
+        import_rows(keep, &db).map_err(old)?;
+    }
+    keep.transaction()
+        .execute("INSERT INTO imported VALUES(1, ?1)", [now()])
+        .map_err(storage)?;
+    Ok(())
+}
+
+/// An error of the group's, in the rusqlite error the import is written in.
+fn queued(error: io::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+}
+
+fn import_rows(keep: &mut Keep<'_>, db: &Connection) -> rusqlite::Result<()> {
+    let me = keep.endpoint().signature_key();
+    let tx = keep.transaction();
+    if let Some((relay, key, user, destination)) = db
+        .query_row("SELECT relay,key,user,destination FROM identity", [], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .optional()?
+    {
+        tx.execute(
+            "INSERT OR IGNORE INTO identity VALUES(1,?1,?2,?3,?4)",
+            params![relay, key, user, destination],
+        )?;
+    }
+    let pairing = db
+        .query_row(
+            "SELECT name,key,origin,group_id,secret,expires,credential,admission FROM pairing",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, u64>(5)?,
+                    r.get::<_, Option<Vec<u8>>>(6)?,
+                    r.get::<_, Option<u64>>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((name, key, origin, group, secret, expires, credential, enrolled)) = pairing else {
+        return Ok(());
+    };
+    tx.execute(
+        "INSERT OR IGNORE INTO pairing(id,name,key,origin,group_id,mls_key,secret,expires,credential)
+         VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![name, key, origin, group, &me[..], secret, expires, credential],
+    )?;
+    // The device of the admission it was enrolled on (none after a removal).
+    if let Some(admission) = enrolled {
+        let pin = db
+            .query_row(
+                "SELECT identity,signing_key FROM device_pin WHERE admission=?1",
+                [admission],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()?;
+        let watch_only = db
+            .query_row(
+                "SELECT watch_only FROM device_policy WHERE admission=?1",
+                [admission],
                 |r| r.get::<_, bool>(0),
             )
-            .map_err(std::io::Error::other)?;
-        if !matches {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "local.db belongs to another relay, key, person or destination",
-            ));
+            .optional()?
+            .unwrap_or(false);
+        let roster = keep.endpoint().members().unwrap_or_default();
+        let tx = keep.transaction();
+        for member in roster.iter().filter(|m| m.signature_key != me) {
+            if pin
+                .as_ref()
+                .is_some_and(|(id, k)| *id != member.identity || k[..] != member.signature_key)
+            {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO devices(principal,identity,watch_only) VALUES(?1,?2,?3)",
+                params![
+                    plexus_mls::principal(&member.signature_key),
+                    member.identity,
+                    watch_only
+                ],
+            )?;
         }
-        tx.commit().map_err(std::io::Error::other)?;
-        Ok(Self {
-            conn: Mutex::new(db),
-            posting: Default::default(),
-            removed: tokio::sync::watch::channel(()).0,
-        })
     }
-
-    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
-        self.conn.lock().expect("local store lock poisoned")
-    }
-
-    pub fn begin_channel(&self, admission: u64, session: &[u8; 16]) -> Result<()> {
-        self.db().execute(
-            "INSERT INTO live_channel(admission,session) VALUES(?1,?2)",
-            params![admission, session],
-        )?;
-        Ok(())
-    }
-
-    pub fn seal(&self, admission: u64, bytes: &[u8]) -> Result<Vec<u8>> {
-        let mut db = self.db();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let sealed = crate::pairing::seal(&tx, admission, bytes)?;
-        tx.commit()?;
-        Ok(sealed)
-    }
-
-    /// A reset survives losing its post response, including a second crash
-    /// during recovery. Retrying it consumes no new MLS generation or offset.
-    pub fn channel_end(&self, admission: u64) -> Result<Option<Vec<u8>>> {
-        let mut db = self.db();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = tx
+    // What waited to be posted, for the admission that was served.
+    if let Some(admission) = legacy_admission(db)? {
+        let mut gaps = db.prepare("SELECT missing_from,first FROM gaps WHERE admission=?1")?;
+        for row in gaps.query_map([admission], |r| {
+            Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?))
+        })? {
+            let (from, first) = row?;
+            keep.transaction()
+                .execute("INSERT OR IGNORE INTO gaps VALUES(?1,?2)", [from, first])?;
+        }
+        let mut replies =
+            db.prepare("SELECT sealed FROM replies WHERE admission=?1 ORDER BY offset")?;
+        for sealed in replies.query_map([admission], |r| r.get::<_, Vec<u8>>(0))? {
+            keep.post(&sealed?).map_err(queued)?;
+        }
+        let live = db
             .query_row(
                 "SELECT session,ended FROM live_channel WHERE admission=?1",
                 [admission],
                 |r| Ok((r.get::<_, [u8; 16]>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
             )
             .optional()?;
-        let Some((id, pending)) = row else {
-            return Ok(None);
-        };
-        if pending.is_some() {
-            return Ok(pending);
+        match live {
+            Some((_, Some(sealed))) => keep.post(&sealed),
+            Some((id, None)) => keep.seal(&plexus_mls::wire::envelope(
+                plexus_mls::wire::ENDED,
+                &id,
+                &[],
+            )),
+            None => Ok(()),
         }
-        let sealed = crate::pairing::seal(&tx, admission, &crate::channel::ended(&id))?;
-        tx.execute(
-            "UPDATE live_channel SET ended=?1 WHERE admission=?2",
-            params![sealed, admission],
-        )?;
-        tx.commit()?;
-        Ok(Some(sealed))
+        .map_err(queued)?;
     }
-
-    pub fn channel_ended(&self, admission: u64) -> Result<()> {
-        self.db().execute(
-            "DELETE FROM live_channel WHERE admission=?1 AND ended IS NOT NULL",
-            [admission],
-        )?;
-        Ok(())
-    }
-
-    pub fn position(&self, admission: u64) -> Result<u64> {
-        cursor(&self.db(), admission)
-    }
-
-    #[cfg(test)]
-    pub fn keep(&self, admission: u64, offset: u64, sealed: &[u8]) -> Result<Option<u64>> {
-        self.receive(admission, offset, sealed)
-            .map(|kept| kept.map(|_| offset))
-    }
-
-    /// The outer option distinguishes an unexpected offset. The inner packet
-    /// is delivered only once, after the MLS state and cursor both commit.
-    pub fn receive(
-        &self,
-        admission: u64,
-        offset: u64,
-        sealed: &[u8],
-    ) -> Result<Option<Option<crate::channel::Packet>>> {
-        let mut db = self.db();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let position = cursor(&tx, admission)?;
-        if offset <= position {
-            let same = tx
-                .query_row(
-                    "SELECT sealed=?3 FROM entries WHERE admission=?1 AND offset=?2",
-                    params![admission, offset, sealed],
-                    |r| r.get::<_, bool>(0),
-                )
-                .optional()?;
-            return Ok((same == Some(true)).then_some(None));
-        }
-        if position.checked_add(1) != Some(offset) {
-            return Ok(None);
-        }
-        let packet = crate::pairing::receive(&tx, admission, offset, sealed)?;
-        tx.execute(
-            "INSERT INTO entries(admission,offset,sealed) VALUES(?1,?2,?3)",
-            params![admission, offset, sealed],
-        )?;
-        advance(&tx, admission, offset)?;
-        tx.commit()?;
-        Ok(Some(packet))
-    }
-
-    pub fn gap(&self, admission: u64, first: u64) -> Result<Option<u64>> {
-        if first == 0 {
-            return Ok(None);
-        }
-        let last_lost = first - 1;
-        let mut db = self.db();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let position = cursor(&tx, admission)?;
-        if last_lost < position {
-            return Ok(None);
-        }
-        if last_lost > position {
-            tx.execute(
-                "INSERT INTO gaps(admission,missing_from,first) VALUES(?1,?2,?3)",
-                params![admission, position + 1, first],
-            )?;
-            advance(&tx, admission, last_lost)?;
-            tx.commit()?;
-            eprintln!(
-                "local-relay: inbox offsets {} through {last_lost} expired before delivery; first available is {first}",
-                position + 1
-            );
-        }
-        Ok(Some(last_lost))
-    }
-
-    pub fn pending(&self, admission: u64) -> Result<Option<(u64, Vec<u8>)>> {
-        self.db()
-            .query_row(
-                "SELECT offset,sealed FROM replies WHERE admission=?1 ORDER BY offset LIMIT 1",
-                [admission],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-    }
-
-    pub fn echoed(&self, admission: u64, offset: u64) -> Result<()> {
-        self.db().execute(
-            "DELETE FROM replies WHERE admission=?1 AND offset=?2",
-            [admission, offset],
-        )?;
-        Ok(())
-    }
-}
-
-fn cursor(db: &Connection, admission: u64) -> Result<u64> {
-    Ok(db
-        .query_row(
-            "SELECT offset FROM cursors WHERE admission=?1",
-            [admission],
-            |row| row.get(0),
-        )
-        .optional()?
-        .unwrap_or(0))
-}
-
-fn advance(db: &Connection, admission: u64, offset: u64) -> Result<()> {
-    db.execute("INSERT INTO cursors VALUES(?1,?2) ON CONFLICT(admission) DO UPDATE SET offset=excluded.offset",
-        [admission, offset])?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        test_group::{Paired, queued},
+        testing::{inbox, machine, outbox},
+    };
+    use plexus_mls::{OPEN_WAIT, wire};
 
-    #[test]
-    fn reopened_store_scopes_cursors_gaps_and_pending_echoes_to_the_admission() {
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let open = || Store::open(dir.path(), "relay", "me", "alice", "work").unwrap();
-        let db = open();
-        let mut group = crate::test_group::Paired::new(dir.path(), "work", "me", 1);
-        let one = group.seal(b"one");
-        let four = group.seal(b"four");
-        assert_eq!(db.keep(1, 2, b"out of order").unwrap(), None);
-        assert_eq!(db.keep(1, 1, &one).unwrap(), Some(1));
-        assert_eq!(db.keep(1, 1, &one).unwrap(), Some(1));
-        assert_eq!(db.keep(1, 1, b"other").unwrap(), None);
-        assert_eq!(db.gap(1, 4).unwrap(), Some(3));
-        assert_eq!(db.gap(1, 4).unwrap(), Some(3));
-        assert_eq!(db.keep(1, 4, &four).unwrap(), Some(4));
-        drop(db);
+    /// An earlier build's directory, mid-flight: a reply not yet echoed and a
+    /// session not yet ended. Both go out once, in order, and nothing is
+    /// imported a second time.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_earlier_store_is_imported_once_with_its_device_policy_and_pending_posts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pair = Paired::new(dir.path(), "work", "machine", 1);
+        let old = Connection::open(dir.path().join(LEGACY)).unwrap();
+        old.execute_batch(
+            "INSERT INTO identity VALUES(1,'relay','machine','person','work');
+             INSERT INTO cursors VALUES(1,3);
+             INSERT INTO device_policy VALUES(1,1);
+             INSERT INTO replies VALUES(1,3,x'7265706c79');
+             INSERT INTO live_channel VALUES(1,x'0102030405060708090a0b0c0d0e0f10',NULL);",
+        )
+        .unwrap();
+        drop(old);
 
-        assert!(Store::open(dir.path(), "relay", "me", "bob", "work").is_err());
-        let db = open();
-        assert_eq!(db.position(1).unwrap(), 4);
-        assert_eq!(db.position(2).unwrap(), 0);
-        assert_eq!(db.pending(2).unwrap(), None);
+        let state = open(dir.path(), OPEN_WAIT, false).unwrap().unwrap();
+        assert_eq!(state.position().unwrap(), 3);
+        assert!(check_identity(&state, "relay", "machine", "someone else", "work").is_err());
+        check_identity(&state, "relay", "machine", "person", "work").unwrap();
+        let queue = queued(dir.path());
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0], b"reply");
+        let id: wire::Id = *b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10";
         assert_eq!(
-            group.read(false, db.pending(1).unwrap().into_iter().collect()),
-            [(1, b"one".to_vec())]
+            pair.device.open(&queue[1]).unwrap(),
+            wire::envelope(wire::ENDED, &id, &[])
         );
-        db.echoed(1, 1).unwrap();
-        assert_eq!(
-            group.read(false, db.pending(1).unwrap().into_iter().collect()),
-            [(4, b"four".to_vec())]
-        );
-        let lost: (u64, u64) = db
-            .db()
+        let db = connect(dir.path()).unwrap();
+        let device = plexus_mls::principal(&pair.device.signature_key());
+        let row: (String, bool) = db
+            .query_row("SELECT principal, watch_only FROM devices", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, (device, true));
+        // The earlier store is marked moved and holds no keys any more.
+        let old = Connection::open(dir.path().join(LEGACY)).unwrap();
+        let erased: bool = old
             .query_row(
-                "SELECT missing_from,first FROM gaps WHERE admission=1",
+                "SELECT length(state)=0 AND EXISTS(SELECT 1 FROM moved) FROM pairing",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(lost, (2, 4));
+        assert!(erased);
+        drop(state);
+
+        // Reopened, the machine posts the queue once and opens the device's
+        // next message as the text API, with nothing imported again.
+        let machine = machine(dir.path());
+        let (attached, posted) = inbox(&machine);
+        assert_eq!(outbox(&posted, 2).await, queue);
+        assert_eq!(attached.keep(4, pair.seal(b"after")).await.unwrap(), 4);
+        let reply = outbox(&posted, 1).await.remove(0);
+        assert_eq!(pair.device.open(&reply).unwrap(), b"after");
+        assert!(queued(dir.path()).is_empty());
+        let rows: u32 = db
+            .query_row("SELECT count(*) FROM devices", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+        drop((attached, machine, db));
+
+        // With `mls.db` gone, nothing is imported from the moved store again.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        for file in ["mls.db", "mls.db-wal", "mls.db-shm"] {
+            let _ = std::fs::remove_file(dir.path().join(file));
+        }
+        assert!(open(dir.path(), OPEN_WAIT, false).unwrap().is_none());
     }
 }

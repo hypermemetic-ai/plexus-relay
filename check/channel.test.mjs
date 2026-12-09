@@ -71,7 +71,8 @@ test("sealed echo.say and echo.count return as the MLS caller and leave no clear
     const {Client} = await import("/pkg/plexus_mls_browser.js");
     const {Codec,Kind} = await import("/plexus-rt.js");
     const {EchoClient} = await import("/echo.plexus.js");
-    const identity = await new DeviceStore(user,name).run((_endpoint,s) => ({result:s.identity}));
+    const {identity,key} = await new DeviceStore(user,name).run((endpoint,s) => ({result:{identity:s.identity,
+      key:Array.from(endpoint().key(), b => b.toString(16).padStart(2,"0")).join("")}}));
     const reply = await session.echo.say(argument);
     // Independently identify which real MLS entries opened to item frames.
     // Each small item fits a single final fragment; ACKs and ends also occupy rows.
@@ -89,9 +90,9 @@ test("sealed echo.say and echo.count return as the MLS caller and leave no clear
     };
     try { for await (const value of session.echo.count(4,item)) rows.push(value); }
     finally { Client.prototype.open_at = open; }
-    return {identity,reply,rows,itemEntries,hash:EchoClient.interface};
+    return {identity,key,reply,rows,itemEntries,hash:EchoClient.interface};
   }, {argument,item,user:f.person,name});
-  assert.deepEqual(observed.reply, {caller:"mls:" + observed.identity, text:argument});
+  assert.deepEqual(observed.reply, {caller:"key:" + observed.key, text:argument});
   assert.deepEqual(observed.rows, [1,2,3,4].map(index => ({index,text:item})));
   // This control uses the same generated outer client and makes a visible entry.
   // Take the snapshot before sending it so that every checked row must be MLS or pairing.
@@ -107,7 +108,7 @@ test("sealed echo.say and echo.count return as the MLS caller and leave no clear
   }
   await f.page.evaluate(async ({clear,name}) => { await testRelay.send(name,new TextEncoder().encode(clear)); }, {clear,name});
   await until("delivery of all captured inbox frames", () =>
-    query(f.localDb(name), "SELECT max(offset) AS n FROM cursors").n === stats(f,0).last);
+    query(f.localDb(name), "SELECT position AS n FROM mls").n === stats(f,0).last);
   await f.stopService();
   const {stores,links} = artifacts(f.dir,f.logPath);
   inspectMarks(stores, ["echo.say","echo.count",observed.hash,argument,item,observed.reply.caller], clear);
@@ -152,7 +153,7 @@ test("SIGKILL ends an active call unknown and the restarted machine discards que
   await stableOutbox(f);
   const before = stats(f,0).last;
   await until("previous connection frames to be kept", () =>
-    query(f.localDb(name), "SELECT max(offset) AS n FROM cursors").n === before);
+    query(f.localDb(name), "SELECT position AS n FROM mls").n === before);
   await f.killLocal(name);
   await f.page.evaluate(() => {
     window.queued = session.echo.say("old open").then(() => "completed", error => error.message);
@@ -266,7 +267,7 @@ test("unsealed input and MLS ciphertext replayed at fresh offsets open no call",
     }
   } finally { db.close(); }
   await until("local relay to consume the forged and replayed entries", () =>
-    query(f.localDb(name), "SELECT max(offset) AS n FROM cursors").n >= last);
+    query(f.localDb(name), "SELECT position AS n FROM mls").n >= last);
   assert.equal((await f.page.evaluate(() => session.echo.say("still valid"))).text,"still valid");
   assert.equal((await events(f)).filter(e => e === "say").length,2,
     "an injected entry opened a call in the local activation");

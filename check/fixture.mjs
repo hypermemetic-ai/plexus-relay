@@ -157,5 +157,5 @@ export async function fixture(t) {
   }
   return {dir, logPath, keyPath, person, local, startLocal, killLocal, echoEvents, rotate, device,
     localDir: name => join(work, name),
-    stopService, localDb: name => join(work,name,"local.db")};
+    stopService, localDb: name => join(work,name,"mls.db")};
 }

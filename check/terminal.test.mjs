@@ -217,7 +217,7 @@ test("unlisted program and folder never start, a watch-only device cannot type, 
       if ((await frames.next()).value.frame.tag !== "screen") throw Error("missing terminal screen");
     });
     const device = (await m.owner("devices")).stdout.trim();
-    assert.match(device,/^mls:[A-Za-z0-9_-]+$/);
+    assert.match(device,/^key:[0-9a-f]{64}$/);
     await m.owner("watch-only",device);
     await assert.rejects(m.page.evaluate(() => terms.write(id,new TextEncoder().encode("forbidden-watch\n"))));
     await assert.rejects(m.page.evaluate(cwd => terms.start("demo",cwd),m.cwd));

@@ -177,14 +177,9 @@ impl Fixture {
         Paired::new(&self.local_dir(seed), NAME, key(seed).principal(), id)
     }
 
-    fn kept(&self, seed: u8) -> Vec<(u64, Vec<u8>)> {
-        let db = Sql::open(self.local_dir(seed).join("local.db")).unwrap();
-        db.prepare("SELECT offset, sealed FROM entries ORDER BY offset")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
+    /// The last inbox offset the machine kept: its group's cursor.
+    fn kept(&self, seed: u8) -> u64 {
+        paired::position(&self.local_dir(seed))
     }
 }
 
@@ -404,7 +399,7 @@ async fn offline_entries_arrive_once_in_order_and_echo_on_reconnect() {
     let mut all = expected;
     all.push((4, vec![4]));
     assert_eq!(group.read(false, await_echo(&alice, ALICE, 4).await), all);
-    assert_eq!(group.read(true, f.kept(LAPTOP)), all);
+    assert_eq!(f.kept(LAPTOP), 4);
 }
 
 #[tokio::test]
@@ -418,7 +413,7 @@ async fn relay_restarts_after_append_and_local_dials_again() {
     connected(&alice, true).await;
     signal(&local, "-STOP");
     assert_eq!(send(&alice, &group.seal(&[42])).await, 1);
-    assert!(f.kept(LAPTOP).is_empty());
+    assert_eq!(f.kept(LAPTOP), 0);
     service.kill().await.unwrap();
     signal(&local, "-CONT");
     let (_service, url) = f.start(&[ALICE]).await;
@@ -428,7 +423,7 @@ async fn relay_restarts_after_append_and_local_dials_again() {
         group.read(false, await_echo(&alice, ALICE, 1).await),
         expected
     );
-    assert_eq!(group.read(true, f.kept(LAPTOP)), expected);
+    assert_eq!(f.kept(LAPTOP), 1);
 }
 
 #[tokio::test]
@@ -507,7 +502,7 @@ async fn retention_gap_is_durable_visible_and_delivery_resumes() {
         notice.contains("offsets 1 through 1") && notice.contains("first available is 2"),
         "{notice}"
     );
-    let local_db = Sql::open(f.local_dir(LAPTOP).join("local.db")).unwrap();
+    let local_db = Sql::open(f.local_dir(LAPTOP).join("mls.db")).unwrap();
     let (from, first): (i64, i64) = local_db
         .query_row("SELECT missing_from,first FROM gaps", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -522,10 +517,7 @@ async fn retention_gap_is_durable_visible_and_delivery_resumes() {
         group.read(false, await_echo(&alice, ALICE, 2).await),
         [(1, vec![2]), (2, vec![3])]
     );
-    assert_eq!(
-        group.read(true, f.kept(LAPTOP)),
-        [(2, vec![2]), (3, vec![3])]
-    );
+    assert_eq!(f.kept(LAPTOP), 3);
 }
 
 #[tokio::test]
@@ -545,7 +537,7 @@ async fn first_claimant_cannot_receive_the_local_relays_bytes() {
     );
     assert_eq!(destination(&bob).await["connected"], false);
     assert!(outbox(&bob, BOB, NAME).await.is_empty());
-    assert!(f.kept(LAPTOP).is_empty());
+    assert_eq!(f.kept(LAPTOP), 0);
 
     call(&bob, "simple_relay.forget", json!({"name":NAME})).await;
     accept(&alice, "wrong-name", LAPTOP).await;
@@ -765,7 +757,84 @@ async fn hundred_connected_relays_keep_their_own_logs_outside_the_tree() {
             group.read(false, await_echo(c, *user, 1).await),
             [(1, vec![*local])]
         );
-        assert_eq!(group.read(true, f.kept(*local)), [(1, vec![*local])]);
+        assert_eq!(f.kept(*local), 1);
         assert_eq!(destination(c).await["connected"], true);
     }
+}
+
+/// LTRANSPORT-12, "a device paired before": a directory the build before
+/// plexus-mls paired (its device pinned as `mls:<identity>`, set watch-only)
+/// is imported at the daemon's first start. The device connects through the
+/// relay with no pairing again, is listed and served as its key, and is still
+/// watch-only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_paired_before_connects_as_its_key_and_keeps_its_permission() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let group = f.paired(LAPTOP);
+    let device = plexus_mls::principal(&group.device.signature_key());
+    {
+        let old = Sql::open(f.local_dir(LAPTOP).join("local.db")).unwrap();
+        let admission: u64 = old
+            .query_row("SELECT admission FROM pairing", [], |r| r.get(0))
+            .unwrap();
+        old.execute(
+            "INSERT INTO device_pin VALUES(?1,?2,?3)",
+            rusqlite::params![admission, b"test device", group.device.signature_key()],
+        )
+        .unwrap();
+        old.execute("INSERT INTO device_policy VALUES(?1,1)", [admission])
+            .unwrap();
+    }
+    let folder = f.local_dir(LAPTOP);
+    let programs = json!({"programs":{"true":["/usr/bin/true"]}, "folders":[folder]});
+    std::fs::write(folder.join("locus.json"), programs.to_string()).unwrap();
+    let _local = f.local_process();
+    connected(&alice, true).await;
+
+    let member_dir = f.dir.path().join("member");
+    let member = plexus_mls::Member::open(
+        plexus_mls::State::create(&member_dir, &group.device).unwrap(),
+        &url,
+        key(RELAY).principal(),
+        &key(ALICE),
+        NAME,
+    )
+    .unwrap();
+    let link = timeout(WAIT, member.connect()).await.unwrap().unwrap();
+    let (conn, driver) = Connection::new(link.channel, Some(local_relay::echo::HASH));
+    tokio::spawn(driver);
+    let reply = call(&conn, "echo.say", json!({"text":"again"})).await;
+    assert_eq!(reply, json!({"text":"again","caller":device}));
+
+    let relay = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_relay"))
+            .args(args)
+            .arg("--data")
+            .arg(f.local_dir(LAPTOP))
+            .arg("--key-file")
+            .arg(f.dir.path().join("local.key"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(relay(&["devices"]), format!("{device}\n"));
+    // Watch-only, as it was: the listed program does not start, until allowed.
+    let start = json!({"kind":"true","cwd":folder});
+    let refused = timeout(WAIT, conn.call("locus.start", start.clone()))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
+    relay(&["allow-input", &device]);
+    let started = timeout(WAIT, conn.call("locus.start", start))
+        .await
+        .unwrap();
+    assert!(started.is_ok(), "{started:?}");
 }

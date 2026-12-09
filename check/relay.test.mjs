@@ -258,7 +258,7 @@ test("fresh registrations under a spent or locally expired secret create no memb
     try {
       if (name === "spent") await deadline(first.pair(token),"owner registration");
       else local.prepare("UPDATE pairing SET expires=unixepoch()-1").run();
-      const {state,credential} = local.prepare("SELECT state,credential FROM pairing").get();
+      const {state,credential} = local.prepare("SELECT endpoint AS state,credential FROM mls, pairing").get();
       assert.equal(credential !== null, name === "spent");
       const fresh = await f.device(name);
       const accepted = await fresh.page.evaluate(async ({token,name}) => {
@@ -275,12 +275,12 @@ test("fresh registrations under a spent or locally expired secret create no memb
       }, {token,name});
       assert.equal(accepted,name === "spent" ? 2 : 1);
       for (let attempt=0; attempt<200; attempt++) {
-        const row = local.prepare("SELECT max(offset) AS delivered FROM cursors").get();
+        const row = local.prepare("SELECT position AS delivered FROM mls").get();
         if (row.delivered === accepted) break;
         await delay(25);
       }
-      assert.equal(local.prepare("SELECT max(offset) AS delivered FROM cursors").get().delivered,accepted);
-      const after = local.prepare("SELECT state, credential, secret IS NULL AS spent FROM pairing").get();
+      assert.equal(local.prepare("SELECT position AS delivered FROM mls").get().delivered,accepted);
+      const after = local.prepare("SELECT endpoint AS state, credential, secret IS NULL AS spent FROM mls, pairing").get();
       // Never print private endpoint state or credential even on a failed comparison.
       assert.ok(Buffer.from(after.state).equals(state),"MLS snapshot changed");
       assert.ok(credential ? Buffer.from(after.credential).equals(credential) : after.credential === null,
