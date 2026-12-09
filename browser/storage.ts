@@ -15,6 +15,10 @@ export interface DeviceState {
   request?: string;
   requestId?: string;
   expires?: number;
+  /** The first pairing's confirmation fingerprint, shown while it waits. */
+  fingerprint?: string;
+  /** A joining device reads the outbox after this offset (PASSKEY-4). */
+  joinFrom?: string;
   pendingText?: string;
   cursor: string;
   sequence: number;

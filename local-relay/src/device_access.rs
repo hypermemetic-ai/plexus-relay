@@ -131,7 +131,7 @@ fn failed(error: impl std::fmt::Display) -> DeviceError {
 }
 
 /// The 32-byte key a `key:<64 lowercase hex>` principal names.
-fn key_of(principal: &str) -> Option<[u8; 32]> {
+pub(crate) fn key_of(principal: &str) -> Option<[u8; 32]> {
     let hex = principal.strip_prefix("key:")?;
     if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;

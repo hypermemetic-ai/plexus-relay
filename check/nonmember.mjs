@@ -70,7 +70,7 @@ export async function checkNonmember({dir, logPath, keyPath, group, mlsKey, fing
   const counts = {applications: 0, welcomes: 0, pairRequests: 0};
   try {
     for (const {direction, sealed} of entries(dir, destination)) {
-      if (sealed.subarray(0, 4).equals(Buffer.from("RLP1"))) {
+      if (["RLP1", "RLP2"].some(prefix => sealed.subarray(0, 4).equals(Buffer.from(prefix)))) {
         assert.equal(direction, 0);
         assert.ok(sealed.length > 32);
         for (const key of keys) {

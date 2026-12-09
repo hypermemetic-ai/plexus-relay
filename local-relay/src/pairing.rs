@@ -1,38 +1,58 @@
 //! One first-device invitation and the enrolled owner's credential live with
-//! the group, in `mls.db`. A pairing request (`RLP1…`) and the text API reach
-//! the daemon as plexus-mls's `Entries`, inside the transaction that keeps
-//! their offset: the Welcome, the spent secret, the device's row and the
-//! cursor commit together, and the Welcome is posted in order with the rest.
-use crate::store::{self, storage};
+//! the group, in `mls.db`. A pairing request and the text API reach the
+//! daemon as plexus-mls's `Entries`, inside the transaction that keeps their
+//! offset: the Welcome, the spent secret, the device's row and the cursor
+//! commit together, and the Welcome is posted in order with the rest.
+//!
+//! A pairing request is `RLP2` (PASSKEY-4): its passkey registration is
+//! over `challenge("machine-pair", SHA-256(mls_key) || group || key_package)`
+//! and checked by PASSKEY-2's verifier. The earlier `RLP1`, whose challenge
+//! was raw, is answered `RLR1 || SHA-256(request)`: the page that sent it
+//! is told to load again and pair anew. A join (`RLA1`, `RLJ1`) is
+//! [`crate::join`]'s.
+use crate::{
+    join,
+    store::{self, storage},
+};
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use futures::{Stream, StreamExt};
 use hkdf::Hkdf;
+use plexus_credentials::passkey::{Enrolled, Policy, Verifier};
 use plexus_mls::{
-    Entries, Entry, Keep,
+    Entries, Entry, Keep, Machine,
     endpoint::Endpoint,
-    rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params},
+    rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params},
 };
-use plexus_transport_mls::wire::Digest;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use std::{io, path::Path, time::Duration};
-
-// The LMLS host exports only its studio service as a library. Compile its
-// actual verifier directly until that crate exports auth::Verifier as well.
-#[allow(dead_code)]
-mod auth {
-    include!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../plexus-transport-LTRANSPORT-9/crates/plexus-transport-mls/layers/src/auth.rs"
-    ));
-}
+use std::{
+    io,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 const TTL_SECONDS: u64 = 300;
-const PREFIX: &[u8] = b"RLP1";
+/// The pairing request this build takes.
+pub const PREFIX: &[u8] = b"RLP2";
+/// The pairing request of the build before (a raw registration challenge).
+pub const OLD_PREFIX: &[u8] = b"RLP1";
+/// What an `RLP1` request is answered with: load the page again.
+pub const RELOAD: &[u8] = b"RLR1";
+/// The version a token names, which the page requires.
+pub const VERSION: u64 = 2;
+/// The passkey purpose a first pairing registers for.
+pub const PURPOSE: &str = "machine-pair";
+/// The attestation policy the demo host reads, as the earlier verifier did.
+const POLICY: &str = "LAYERS_ATTESTATION_POLICY";
 /// A running daemon holds the group; an invitation is then written beside it.
 const HELD: Duration = Duration::from_millis(100);
 
@@ -50,6 +70,59 @@ fn aes_key(secret: &[u8], fingerprint: &[u8]) -> [u8; 32] {
     key
 }
 
+/// The machine's verifier for its own origin: PASSKEY-2's, for the two
+/// machine purposes alone, under the demo's attestation policy when
+/// `LAYERS_ATTESTATION_POLICY` names one.
+pub(crate) fn verifier(origin: &str) -> io::Result<Verifier> {
+    let url = url::Url::parse(origin).map_err(|e| io::Error::other(format!("origin: {e}")))?;
+    let rp_id = url
+        .host_str()
+        .ok_or_else(|| io::Error::other("origin: no host"))?;
+    let verifier = Verifier::new(rp_id, &[origin], &[PURPOSE, join::PURPOSE])
+        .map_err(|e| io::Error::other(format!("passkey verifier: {e}")))?;
+    Ok(match std::env::var_os(POLICY) {
+        Some(path) if !path.is_empty() => verifier.with_attestation_policy(
+            Policy::read(Path::new(&path))
+                .map_err(|e| io::Error::other(format!("{POLICY}: {e}")))?,
+        ),
+        _ => verifier,
+    })
+}
+
+/// The enrolled passkey as `pairing.credential` keeps it: PASSKEY-2's
+/// `Enrolled` as JSON, or what an earlier build kept (webauthn-rs-core's
+/// `Credential` as JSON).
+pub(crate) fn enrolled(kept: &[u8]) -> Option<Enrolled> {
+    serde_json::from_slice(kept)
+        .ok()
+        .or_else(|| Enrolled::from_webauthn_rs_credential(kept).ok())
+}
+
+/// The statement a first pairing's registration is over:
+/// `SHA-256(machine's MLS key) || group || key_package`. It binds what the
+/// earlier raw challenge bound (the fingerprint and the key package), and
+/// the group.
+pub fn statement(mls_key: &[u8], group: &[u8], key_package: &[u8]) -> Vec<u8> {
+    [&Sha256::digest(mls_key)[..], group, key_package].concat()
+}
+
+/// The short fingerprint the machine shows when it confirms a first pairing,
+/// and the page shows beside it: the first six bytes of
+/// `SHA-256("simple-relay/confirm/1" || 0x00 || device_key || credential_id)`,
+/// as `xxxx-xxxx-xxxx`.
+pub fn fingerprint(device_key: &[u8], credential_id: &[u8]) -> String {
+    let digest = Sha256::new()
+        .chain_update(b"simple-relay/confirm/1\0")
+        .chain_update(device_key)
+        .chain_update(credential_id)
+        .finalize();
+    digest[..6]
+        .chunks(2)
+        .map(|pair| format!("{:02x}{:02x}", pair[0], pair[1]))
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
 /// Reissuing an unconsumed invitation rotates its secret. Once paired only
 /// membership management can change the owner.
 pub fn issue(dir: &Path, name: &str, tls_key: &str, origin: &str) -> Result<String> {
@@ -57,7 +130,7 @@ pub fn issue(dir: &Path, name: &str, tls_key: &str, origin: &str) -> Result<Stri
         plexus::ContextKeys::valid_value(name),
         "invalid destination name"
     );
-    let verifier = auth::Verifier::new(origin)?;
+    let verifier = verifier(origin)?;
     // Not running, the daemon holds nothing: the group is opened (or made)
     // here. Running, it holds it, and has already kept its key in `pairing`.
     let held = match store::open(dir, HELD, true) {
@@ -121,9 +194,12 @@ pub fn issue(dir: &Path, name: &str, tls_key: &str, origin: &str) -> Result<Stri
             expires
         ],
     )?;
+    // A new invitation replaces a request still waiting to be confirmed.
+    tx.execute("DELETE FROM pending_pairing", [])?;
     let token = serde_json::json!({"name":name,"key":tls_key,"mlsKey":B64.encode(&mls_key),
         "fingerprint":B64.encode(fingerprint),"group":B64.encode(group),"secret":B64.encode(secret),
-        "origin":origin,"expires":expires,"hardware":verifier.requires_hardware()});
+        "origin":origin,"expires":expires,"hardware":verifier.requires_attestation(),
+        "pairing":VERSION});
     tx.commit()?;
     Ok(format!(
         "relay1.{}",
@@ -131,6 +207,7 @@ pub fn issue(dir: &Path, name: &str, tls_key: &str, origin: &str) -> Result<Stri
     ))
 }
 
+/// What an `RLP2` request carries, sealed under the invitation's secret.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Registration {
@@ -138,23 +215,22 @@ struct Registration {
     device_key: String,
     key_package: String,
     credential_id: String,
-    public_key_spki: String,
     attestation_object: String,
     #[serde(rename = "clientDataJSON")]
     client_data: String,
 }
 
 struct Enrollment {
-    credential: Vec<u8>,
+    enrolled: Enrolled,
     identity: Vec<u8>,
     signing_key: [u8; 32],
+    key_package: Vec<u8>,
 }
 
-/// Check the request and invite its device: the group is created with it,
-/// and its Welcome is queued in the endpoint (posted in order by plexus-mls).
+/// Open the request and check its registration: nothing is changed.
 fn enroll(
-    host: &mut Endpoint,
-    verifier: &auth::Verifier,
+    host: &Endpoint,
+    verifier: &Verifier,
     key: &[u8],
     group: &[u8],
     payload: &[u8],
@@ -172,35 +248,36 @@ fn enroll(
         )
         .map_err(|_| anyhow!("invalid invitation"))?;
     let registration: Registration = serde_json::from_slice(&plain)?;
-    let fingerprint = Sha256::digest(host.signature_key());
-    let package = B64.decode(registration.key_package)?;
-    let challenge = Sha256::new()
-        .chain_update(fingerprint)
-        .chain_update(&package)
-        .finalize();
-    let credential = verifier.enroll(
-        &fingerprint,
-        Digest(challenge.into()),
-        &B64.decode(registration.credential_id)?,
-        &B64.decode(registration.public_key_spki)?,
-        B64.decode(registration.attestation_object)?,
-        B64.decode(registration.client_data)?,
+    let key_package = B64.decode(registration.key_package)?;
+    let enrolled = verifier.enrol(
+        PURPOSE,
+        &statement(&host.signature_key(), group, &key_package),
+        &B64.decode(registration.attestation_object)?,
+        &B64.decode(registration.client_data)?,
     )?;
+    ensure!(
+        B64.decode(registration.credential_id)? == enrolled.credential_id,
+        "the request names another credential than it registered"
+    );
     let identity = B64.decode(registration.identity)?;
     let signing_key: [u8; 32] = B64
         .decode(registration.device_key)?
         .try_into()
         .map_err(|_| anyhow!("device key is not 32 bytes"))?;
-    host.invite_destination(group, &identity, &signing_key, &package)?;
     Ok(Enrollment {
-        credential: serde_json::to_vec(&credential)?,
+        enrolled,
         identity,
         signing_key,
+        key_package,
     })
 }
 
-/// The daemon's part of the inbox: pairing requests and the text API.
-pub(crate) struct Pairing;
+/// The daemon's part of the inbox: pairing requests, joins and the text API.
+#[derive(Default)]
+pub(crate) struct Pairing {
+    /// Started `--confirm`: a first pairing waits for a keystroke.
+    pub(crate) confirm: Arc<AtomicBool>,
+}
 
 impl Entries for Pairing {
     /// A malformed or refused entry changes nothing and passes, so a bad
@@ -208,11 +285,14 @@ impl Entries for Pairing {
     /// keeps nothing, and the entry is delivered again.
     fn entry(&self, keep: &mut Keep<'_>, _offset: u64, entry: Entry<'_>) -> io::Result<()> {
         match entry {
-            Entry::Sealed(bytes) => match bytes.strip_prefix(PREFIX) {
-                Some(payload) => pair(keep, payload),
-                None => Ok(()),
+            Entry::Sealed(bytes) => match bytes.get(..4) {
+                Some(PREFIX) => pair(keep, &bytes[4..], self.confirm.load(Ordering::SeqCst)),
+                Some(OLD_PREFIX) => reload(keep, bytes),
+                Some(join::ASK) => join::ask(keep, bytes),
+                Some(join::JOIN) => join::join(keep, bytes),
+                _ => Ok(()),
             },
-            // The text API: what a paired device sealed is sealed back to it.
+            // The text API: what a paired device sealed is sealed back to the group.
             Entry::Opened { plaintext, sender } => {
                 if device(
                     keep.transaction(),
@@ -235,7 +315,24 @@ fn device(tx: &Transaction<'_>, principal: &str) -> io::Result<bool> {
     .map_err(storage)
 }
 
-fn pair(keep: &mut Keep<'_>, payload: &[u8]) -> io::Result<()> {
+/// An earlier page's request, while an invitation is open: answered with
+/// the reload record, which names the request by its hash.
+fn reload(keep: &mut Keep<'_>, request: &[u8]) -> io::Result<()> {
+    let open: bool = keep
+        .transaction()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pairing WHERE credential IS NULL AND secret IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if open {
+        keep.post(&[RELOAD, &Sha256::digest(request)[..]].concat())?;
+    }
+    Ok(())
+}
+
+fn pair(keep: &mut Keep<'_>, payload: &[u8], confirm: bool) -> io::Result<()> {
     let row = keep
         .transaction()
         .query_row(
@@ -261,14 +358,52 @@ fn pair(keep: &mut Keep<'_>, payload: &[u8]) -> io::Result<()> {
             .map_err(storage)?;
         return Ok(());
     }
-    let verifier = auth::Verifier::new(&origin).map_err(io::Error::other)?;
-    let Ok(enrollment) = enroll(keep.endpoint(), &verifier, &key, &group, payload) else {
-        return Ok(());
+    let verifier = verifier(&origin)?;
+    let enrollment = match enroll(keep.endpoint(), &verifier, &key, &group, payload) {
+        Ok(enrollment) => enrollment,
+        Err(e) => {
+            eprintln!("local-relay: a pairing request was refused: {e}");
+            return Ok(());
+        }
     };
+    if confirm {
+        // Spent, and held for the keystroke at the machine.
+        let fingerprint = fingerprint(&enrollment.signing_key, &enrollment.enrolled.credential_id);
+        let tx = keep.transaction();
+        tx.execute("UPDATE pairing SET secret=NULL", [])
+            .map_err(storage)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO pending_pairing VALUES(1,?1,?2,?3,?4,?5,?6)",
+            params![
+                enrollment.identity,
+                &enrollment.signing_key[..],
+                enrollment.key_package,
+                serde_json::to_vec(&enrollment.enrolled).map_err(io::Error::other)?,
+                fingerprint,
+                expires
+            ],
+        )
+        .map_err(storage)?;
+        return Ok(());
+    }
+    admit(keep, &group, enrollment)
+}
+
+/// The group made with the device, its Welcome queued; the passkey kept.
+fn admit(keep: &mut Keep<'_>, group: &[u8], enrollment: Enrollment) -> io::Result<()> {
+    if let Err(e) = keep.endpoint().invite_destination(
+        group,
+        &enrollment.identity,
+        &enrollment.signing_key,
+        &enrollment.key_package,
+    ) {
+        eprintln!("local-relay: a pairing request was refused: MLS: {e}");
+        return Ok(());
+    }
     let tx = keep.transaction();
     tx.execute(
         "UPDATE pairing SET credential=?1,secret=NULL",
-        [enrollment.credential],
+        [serde_json::to_vec(&enrollment.enrolled).map_err(io::Error::other)?],
     )
     .map_err(storage)?;
     tx.execute(
@@ -282,6 +417,105 @@ fn pair(keep: &mut Keep<'_>, payload: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// The first pairing waiting for a keystroke, by its fingerprint.
+pub(crate) fn pending(db: &Connection) -> io::Result<Option<String>> {
+    db.query_row(
+        "SELECT fingerprint FROM pending_pairing WHERE expires>?1",
+        [store::now()],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(storage)
+}
+
+/// The keystroke: the pending pairing shown as `shown` is added when
+/// `add`, else dropped (a new invitation is then needed). `false` when
+/// nothing was added: refused, expired, or no longer the one shown.
+pub(crate) fn decide(keep: &mut Keep<'_>, shown: &str, add: bool) -> io::Result<bool> {
+    let tx = keep.transaction();
+    let row = tx
+        .query_row(
+            "SELECT identity,device_key,key_package,credential,fingerprint,expires,
+                    (SELECT group_id FROM pairing)
+             FROM pending_pairing",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, [u8; 32]>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, u64>(5)?,
+                    r.get::<_, Vec<u8>>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some((identity, signing_key, key_package, credential, fingerprint, expires, group)) = row
+    else {
+        return Ok(false);
+    };
+    if fingerprint != shown {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM pending_pairing", [])
+        .map_err(storage)?;
+    let Some(enrolled) = enrolled(&credential).filter(|_| add && store::now() < expires) else {
+        return Ok(false);
+    };
+    admit(
+        keep,
+        &group,
+        Enrollment {
+            enrolled,
+            identity,
+            signing_key,
+            key_package,
+        },
+    )?;
+    Ok(keep
+        .endpoint()
+        .members()
+        .is_ok_and(|m| m.iter().any(|m| m.signature_key == signing_key)))
+}
+
+/// `--confirm`: each first pairing that waits is shown by its fingerprint
+/// (`say`), and added only when the next line typed after it is shown is
+/// `y`; any other line refuses it. Ends when the lines do.
+pub(crate) async fn confirm(
+    machine: &Machine,
+    db: &Connection,
+    mut lines: impl Stream<Item = String> + Unpin,
+    mut say: impl FnMut(&str),
+) -> io::Result<()> {
+    loop {
+        let Some(shown) = pending(db)? else {
+            // A line typed while nothing waits confirms nothing: it is dropped.
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                line = lines.next() => if line.is_none() { return Ok(()) },
+            }
+            continue;
+        };
+        say(&format!(
+            "A device asks to pair with this machine. Its fingerprint, which its page shows too: {shown}\n\
+             Type y and Enter to add it; anything else refuses it."
+        ));
+        let Some(line) = lines.next().await else {
+            return Ok(());
+        };
+        let add = line.trim() == "y";
+        let added = machine.state().with(|keep| decide(keep, &shown, add))?;
+        say(if added {
+            "Added."
+        } else {
+            "Not added: pair it again with a fresh invitation."
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -289,12 +523,16 @@ mod tests {
     use plexus_mls::rusqlite::Connection;
     use serde_json::Value;
 
+    #[allow(dead_code)]
     mod registration {
         include!("../tests/support/registration.rs");
     }
 
     fn token(dir: &Path) -> Value {
-        let text = issue(dir, "work", "test machine", "http://localhost:43117").unwrap();
+        token_of(&issue(dir, "work", "test machine", "http://localhost:43117").unwrap())
+    }
+
+    fn token_of(text: &str) -> Value {
         serde_json::from_slice(&B64.decode(text.strip_prefix("relay1.").unwrap()).unwrap()).unwrap()
     }
 
@@ -340,8 +578,8 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        let cred: webauthn_rs_core::proto::Credential = serde_json::from_slice(&cred).unwrap();
-        assert_eq!(cred.cred_id.as_slice(), b"test-ES256-key");
+        let cred: Enrolled = serde_json::from_slice(&cred).unwrap();
+        assert_eq!(cred.credential_id.as_slice(), b"test-ES256-key");
         let hello = device.seal(b"hello").unwrap();
         device.acknowledge(&hello).unwrap();
         assert_eq!(inbox.keep(4, hello).await.unwrap(), 4);
@@ -411,5 +649,110 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(posted.lock().unwrap().is_empty());
+    }
+
+    /// The token names the pairing's version, which the page requires.
+    #[test]
+    fn a_token_names_the_new_pairing_version() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(token(dir.path())["pairing"], VERSION);
+    }
+
+    /// PASSKEY-1 › the first pairing on the rule: an earlier page's `RLP1`
+    /// is answered with the reload record naming it, and pairs nothing; the
+    /// invitation it used still pairs a request of the new version.
+    #[tokio::test]
+    async fn an_old_version_request_is_answered_with_the_reload_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let invite = token(dir.path());
+        let machine = machine(dir.path());
+        let (inbox, posted) = inbox(&machine);
+        let mut device = Endpoint::new(b"test device").unwrap();
+        let old = registration::old_request(&invite, &mut device);
+        assert_eq!(inbox.keep(1, old.clone()).await.unwrap(), 1);
+        let reload = outbox(&posted, 1).await.remove(0);
+        assert_eq!(reload, [RELOAD, &Sha256::digest(&old)[..]].concat());
+        assert!(machine.state().members().is_err(), "no group was made");
+
+        let fresh = registration::request(&invite, &mut device, true);
+        assert_eq!(inbox.keep(2, fresh).await.unwrap(), 2);
+        let welcome = outbox(&posted, 1).await.remove(0);
+        join(&mut device, &invite, &welcome);
+        // Once paired, an old request is not answered any more.
+        assert_eq!(inbox.keep(3, old).await.unwrap(), 3);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(posted.lock().unwrap().is_empty());
+    }
+
+    /// PASSKEY-1 › *the first pairing, confirmed*: started `--confirm`, the
+    /// machine shows the fingerprint the page computes, adds nothing until
+    /// a `y` is typed, and refuses on anything else.
+    #[tokio::test]
+    async fn a_confirmed_first_pairing_waits_for_the_keystroke() {
+        for (typed, added) in [("n", false), ("y", true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let invite = token(dir.path());
+            let state = store::open(dir.path(), plexus_mls::OPEN_WAIT, false)
+                .unwrap()
+                .unwrap();
+            let confirming = Pairing::default();
+            confirming.confirm.store(true, Ordering::SeqCst);
+            let machine = Machine::new(state.with_entries(confirming)).unwrap();
+            let (inbox, posted) = inbox(&machine);
+            let mut device = Endpoint::new(b"test device").unwrap();
+            let request = registration::request(&invite, &mut device, true);
+            assert_eq!(inbox.keep(1, request).await.unwrap(), 1);
+            // Verified and held: nothing added, nothing posted, the secret spent.
+            let db = store::connect(dir.path()).unwrap();
+            let shown = pending(&db).unwrap().expect("a pairing waits");
+            assert_eq!(
+                shown,
+                fingerprint(&device.signature_key(), &registration::passkey().id)
+            );
+            assert!(machine.state().members().is_err());
+            assert!(posted.lock().unwrap().is_empty());
+            // A new invitation drops what waits: the request comes again under it.
+            issue(dir.path(), "work", "test machine", "http://localhost:43117").unwrap();
+            assert_eq!(pending(&db).unwrap(), None);
+            let again = token_of(
+                &issue(dir.path(), "work", "test machine", "http://localhost:43117").unwrap(),
+            );
+            let request = registration::request(&again, &mut device, true);
+            assert_eq!(inbox.keep(2, request).await.unwrap(), 2);
+            let shown = pending(&db).unwrap().expect("a pairing waits");
+
+            let (keys, lines) = futures::channel::mpsc::unbounded();
+            let said = std::sync::Mutex::new(Vec::<String>::new());
+            let confirming = confirm(&machine, &db, lines, |line| {
+                said.lock().unwrap().push(line.into())
+            });
+            let typing = async {
+                while said.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                assert!(said.lock().unwrap()[0].contains(&shown));
+                assert!(
+                    machine.state().members().is_err(),
+                    "added before the keystroke"
+                );
+                keys.unbounded_send(typed.to_owned()).unwrap();
+                while said.lock().unwrap().len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                keys.close_channel();
+            };
+            let (ended, ()) = futures::join!(confirming, typing);
+            ended.unwrap();
+            assert_eq!(machine.state().members().is_ok(), added);
+            assert_eq!(pending(&db).unwrap(), None);
+            if added {
+                let welcome = outbox(&posted, 1).await.remove(0);
+                join(&mut device, &again, &welcome);
+                let rows: u32 = db
+                    .query_row("SELECT count(*) FROM devices", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(rows, 1);
+            }
+        }
     }
 }

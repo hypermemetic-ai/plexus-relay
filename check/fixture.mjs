@@ -53,7 +53,7 @@ export async function fixture(t) {
   async function start(program, args, log, options = {}) {
     const stream = createWriteStream(log, {mode:0o600});
     await once(stream, "open");
-    const child = spawn(program, args, {...options, stdio:["ignore","pipe",stream]});
+    const child = spawn(program, args, {...options, stdio:[options.stdin ?? "ignore","pipe",stream]});
     const exited = once(child, "exit");
     await once(child, "spawn");
     stop.push(async () => {
@@ -92,13 +92,17 @@ export async function fixture(t) {
 
   const daemons = new Map();
   const echoEvents = name => join(work, name, "echo-events");
-  async function startLocal(name, traceEcho = false) {
+  // `confirm` starts the machine `--confirm` (PASSKEY-4): its stdin is a
+  // pipe the check types into, and its stdout says what waits.
+  async function startLocal(name, traceEcho = false, confirm = false) {
     const path = join(work, name);
     const child = await start(join(bin,"relay"), ["--data",path,"--key-file",join(path,"local.key"),
-      "--server-key",service.key,"--user",person,"--destination",name,"--url",service.door],
-      join(path,"daemon.log"), {env: traceEcho
+      "--server-key",service.key,"--user",person,"--destination",name,"--url",service.door,
+      ...(confirm ? ["--confirm"] : [])],
+      join(path,"daemon.log"), {stdin: confirm ? "pipe" : "ignore", env: traceEcho
         ? {...process.env, RELAY_CHECK_ECHO_EVENTS:echoEvents(name)} : process.env});
     daemons.set(name, child);
+    return child;
   }
   async function killLocal(name) {
     const child = daemons.get(name);
@@ -116,6 +120,12 @@ export async function fixture(t) {
     const token = await rotate(name);
     if (runDaemon) await startLocal(name, traceEcho);
     return token;
+  }
+
+  // `relay card`: the machine's public keys, as a further device is given them.
+  async function card(name) {
+    const {stdout} = await run(join(bin,"relay"), ["card","--data",join(work,name)]);
+    return stdout.trim();
   }
 
   async function device(name) {
@@ -155,7 +165,7 @@ export async function fixture(t) {
     };
     return {page, context, cdp, authenticatorId, load, pair};
   }
-  return {dir, logPath, keyPath, person, local, startLocal, killLocal, echoEvents, rotate, device,
+  return {dir, logPath, keyPath, person, local, startLocal, killLocal, echoEvents, rotate, device, card,
     localDir: name => join(work, name),
     stopService, localDb: name => join(work,name,"mls.db")};
 }

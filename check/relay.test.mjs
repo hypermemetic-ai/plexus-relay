@@ -175,7 +175,7 @@ test("substituted MLS key and targeted rogue Welcome are refused", async t => {
     if (!request) await delay(50);
   }
   assert.ok(request, "missing enrollment");
-  assert.equal(request.subarray(0,4).toString(),"RLP1");
+  assert.equal(request.subarray(0,4).toString(),"RLP2");
   const k = hkdfSync("sha256",decode(invite.secret),decode(invite.fingerprint),"simple-relay/pair/v1",32);
   const aes = createDecipheriv("aes-256-gcm",k,request.subarray(4,16));
   aes.setAAD(decode(invite.group));

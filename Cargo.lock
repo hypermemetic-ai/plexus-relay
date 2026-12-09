@@ -2013,6 +2013,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plexus-credentials"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_cbor_2",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+ "uuid",
+ "webauthn-attestation-ca",
+ "webauthn-rs-core",
+ "x509-parser 0.16.0",
+]
+
+[[package]]
 name = "plexus-gen"
 version = "0.0.0"
 dependencies = [
@@ -2135,10 +2151,12 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.22.1",
+ "ed25519-dalek",
  "futures",
  "getrandom 0.4.3",
  "hkdf 0.12.4",
  "p256",
+ "plexus-credentials",
  "plexus-locus",
  "plexus-mls",
  "plexus-mls-endpoint",
@@ -2155,10 +2173,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
- "uuid",
- "webauthn-attestation-ca",
  "webauthn-rs-core",
- "x509-parser 0.16.0",
 ]
 
 [[package]]

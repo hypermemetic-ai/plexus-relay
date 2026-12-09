@@ -40,7 +40,19 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
             principal TEXT PRIMARY KEY, identity BLOB NOT NULL, watch_only INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS gaps (missing_from INTEGER PRIMARY KEY, first INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS imported (singleton INTEGER PRIMARY KEY CHECK(singleton=1), at INTEGER NOT NULL);",
+        CREATE TABLE IF NOT EXISTS imported (singleton INTEGER PRIMARY KEY CHECK(singleton=1), at INTEGER NOT NULL);
+        -- PASSKEY-4: the seed of the machine's MLS signing key, which signs a
+        -- joining device's challenge; the nonces issued, each used once; a
+        -- first pairing waiting for a keystroke at the machine (`--confirm`).
+        CREATE TABLE IF NOT EXISTS signer (singleton INTEGER PRIMARY KEY CHECK(singleton=1), seed BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS join_nonces (
+            nonce BLOB PRIMARY KEY, device_key BLOB NOT NULL, identity BLOB NOT NULL, expires INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_pairing (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity BLOB NOT NULL,
+            device_key BLOB NOT NULL, key_package BLOB NOT NULL, credential BLOB NOT NULL,
+            fingerprint TEXT NOT NULL, expires INTEGER NOT NULL
+        );",
     )
 }
 
@@ -97,10 +109,52 @@ pub(crate) fn open(dir: &Path, wait: Duration, create: bool) -> io::Result<Optio
     };
     state.with(|keep| {
         schema(keep.transaction()).map_err(storage)?;
-        upgrade(keep, dir)
+        upgrade(keep, dir)?;
+        signing_key(keep)
     })?;
     retire_legacy(dir)?;
     Ok(Some(state))
+}
+
+/// A machine with no group and no invitation yet takes an MLS key made from
+/// a seed it keeps (`signer`), so that it can sign a joining device's
+/// challenge with the key its card names (PASSKEY-4). The endpoint has no
+/// signing call of its own: a machine paired by an earlier build keeps the
+/// key it made, cannot sign, and admits no further device until it is
+/// paired again.
+fn signing_key(keep: &mut Keep<'_>) -> io::Result<()> {
+    let tx = keep.transaction();
+    let settled: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM signer) OR EXISTS(SELECT 1 FROM pairing)",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if settled || keep.endpoint().members().is_ok() {
+        return Ok(());
+    }
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).map_err(|_| io::Error::other("system RNG unavailable"))?;
+    *keep.endpoint() =
+        Endpoint::with_key(HOST, &seed).map_err(|e| io::Error::other(format!("MLS: {e}")))?;
+    keep.transaction()
+        .execute("INSERT INTO signer VALUES(1, ?1)", [&seed[..]])
+        .map_err(storage)?;
+    seed.fill(0);
+    Ok(())
+}
+
+/// The key this machine signs a challenge with: its MLS key's, when it was
+/// made from the seed it keeps. `None` for a machine paired before.
+pub(crate) fn signer(keep: &mut Keep<'_>) -> io::Result<Option<ed25519_dalek::SigningKey>> {
+    let seed: Option<[u8; 32]> = keep
+        .transaction()
+        .query_row("SELECT seed FROM signer", [], |r| r.get(0))
+        .optional()
+        .map_err(storage)?;
+    let key = seed.map(|seed| ed25519_dalek::SigningKey::from_bytes(&seed));
+    Ok(key.filter(|key| key.verifying_key().to_bytes() == keep.endpoint().signature_key()))
 }
 
 /// After the import has committed: `local.db` is marked moved, so it is

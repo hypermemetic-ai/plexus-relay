@@ -7,14 +7,15 @@ use std::{
 
 mod terminal_cli;
 
-use local_relay::{LocalRelay, devices::Devices, pairing};
+use local_relay::{LocalRelay, devices::Devices, join, pairing};
 use locus::locus::Locus;
 use plexus::PeerInterface;
 use plexus::tls::Identity;
 
 const USAGE: &str = "\
 relay pair --name NAME [--origin http://localhost:PORT]
-relay --destination NAME --server-key PIN --user PERSON --url wss://HOST:PORT
+relay --destination NAME --server-key PIN --user PERSON --url wss://HOST:PORT [--confirm]
+relay card [--destination NAME]
 relay run PROGRAM [--cwd DIR] [--destination NAME]
 relay join SESSION [--after OFFSET] [--destination NAME]
 relay devices [--destination NAME]
@@ -62,14 +63,20 @@ async fn main() -> io::Result<()> {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
         }
-        "" | "pair" | "devices" => String::new(),
+        "" | "pair" | "devices" | "card" => String::new(),
         _ => return Err(usage()),
     };
     let mut options = HashMap::new();
+    let mut confirm = false;
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!("{USAGE}");
             return Ok(());
+        }
+        // A first pairing waits for a keystroke at this terminal (PASSKEY-4).
+        if arg == "--confirm" && command.is_empty() && !confirm {
+            confirm = true;
+            continue;
         }
         let flag = arg.to_str().ok_or_else(usage)?;
         let allowed = matches!(flag, "--data" | "--key-file")
@@ -114,6 +121,11 @@ async fn main() -> io::Result<()> {
             None => terminal_cli::running(&root)?,
         }
     };
+    if command == "card" {
+        // The machine's public keys, for a further device to pin: no secret.
+        println!("{}", join::card(&dir)?.encode());
+        return Ok(());
+    }
     let me = local_identity(&dir, get("--key-file"), command == "pair")?;
     if !matches!(command, "pair" | "") {
         let conn = terminal_cli::connect(&dir, &me).await?;
@@ -168,8 +180,31 @@ async fn main() -> io::Result<()> {
     if !url.starts_with("wss://") {
         return Err(usage());
     }
-    let local = LocalRelay::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
+    let mut local = LocalRelay::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
+    if confirm {
+        local = local.confirming();
+    }
     let _terminal = terminal_cli::listen(&dir, &me, local.owner_server()).await?;
-    local.run(url).await;
+    if !confirm {
+        local.run(url).await;
+        return Ok(());
+    }
+    let (typed, lines) = futures::channel::mpsc::unbounded();
+    std::thread::spawn(move || {
+        for line in io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if typed.unbounded_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let confirming = async {
+        if let Err(e) = local.confirm(lines, |said| println!("{said}")).await {
+            eprintln!("local-relay: confirming pairings: {e}");
+        }
+        eprintln!("local-relay: no more input: further first pairings wait unconfirmed");
+        futures::future::pending::<()>().await
+    };
+    tokio::join!(local.run(url), confirming);
     Ok(())
 }

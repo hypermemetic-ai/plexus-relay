@@ -159,3 +159,16 @@ All commands below ran from `simple-relay/` on 2026-12-03.
 The run used RELAY-4 revision `957549ad5fd8`, the Plexus TypeScript runtime at `93f0214cae8a`, and plexus-ui at `c0a8f2178849`. The LMLS library exports its service and keeps the registration verifier private. The local relay compiles the upstream verifier source by path. The browser uses the public Wasm snapshot and restore methods because the RELAY-4 IndexedDB adapter has no hook to add a message to its state transaction.
 
 The generated TypeScript runtime represents wire integers as JavaScript numbers during encoding and decoding. Offsets are exact through `Number.MAX_SAFE_INTEGER`. Hardware attestation follows the LMLS verifier's configured policy. This run exercised a virtual authenticator.
+
+## A further device joins (PASSKEY-4)
+
+`node --test check/join.test.mjs` (run by `./check/run.sh` after the channel check) pairs a first Chromium page on the new request (`RLP2`, its registration over `challenge("machine-pair", …)`), then:
+
+| Scenario | Observation |
+| --- | --- |
+| A second browser | `relay card` and the paired page's `device.card()` print the same card. The first page's passkey is copied into a second page's virtual authenticator (as a synced passkey or a moved security key would be). The second page joins with the card and one assertion; both pages open the next Echo reply and the second page's history holds nothing sent before it joined. Both call `echo.say` at once and each is answered its own `key:`; `relay devices` lists both; `relay remove` ends the second page's session while the first keeps calling. |
+| The relay stands in as the machine | With the machine stopped, a challenge the relay signs with a key of its own is refused before any touch. For a third page the machine's real challenge is answered, the machine is stopped before the join reaches it, and a Welcome from a group the relay made for that page's key package is refused. |
+| An earlier page's request | A request of the earlier version (`RLP1`) left in a page's store is answered `RLR1 \|\| SHA-256(request)`; the page drops it with `PairingOutdated` and pairs again on the same invitation. |
+| The first pairing, confirmed | The machine started `--confirm` prints the fingerprint the page's `pair(token, signal, shown)` callback receives; nothing is added until `y` is typed on the machine's stdin. |
+
+The relay's appends in the second case write `receipts` and `entries` as the service's store does, so the service's next append takes the following offset.

@@ -3,11 +3,15 @@ import { mountNative } from "./host.js";
 import { Connection, PlexusFailure } from "./plexus-rt.ts";
 import { SimpleRelayClient } from "./simple-relay.plexus.ts";
 import type { Entry, ReadError } from "./outbox.plexus.ts";
-import { decode, encode, invitation, registration } from "./pairing.ts";
+import {
+  PairingOutdated, askRecord, assertJoin, decode, encode, formatCard, invitation, isPrivateMessage, isReload,
+  isWelcome, joinRecord, joinStatement, openChallenge, pairingRequest, parseCard, NotTheMachine,
+} from "./pairing.ts";
 import { isChannelPacket, openLocal } from "./channel.ts";
 import { DeviceStore, type StoredMessage } from "./storage.ts";
 
 export { Codec, Connection, socketChannel } from "./plexus-rt.ts";
+export { NotTheMachine, PairingOutdated, formatCard, parseCard } from "./pairing.ts";
 
 const utf8 = new TextEncoder();
 
@@ -49,6 +53,19 @@ async function* watch(entries: AsyncIterable<Entry>, signal?: AbortSignal) {
   }
 }
 
+// Whether this endpoint is still in its group: a throwaway copy seals, as an
+// evicted member's cannot (OpenMLS refuses to use a group it was removed from).
+function stillMember(client: Client) {
+  const snapshot = client.snapshot();
+  let copy: Client | undefined;
+  try {
+    copy = Client.restore(snapshot);
+    copy.seal_bytes(new Uint8Array(0));
+    return true;
+  } catch { return false; }
+  finally { copy?.free(); snapshot.fill(0); }
+}
+
 function head(client: Client) {
   const message = client.next_outgoing();
   if (!message) return;
@@ -78,7 +95,7 @@ export async function openDevice(connection: Connection, user: string, destinati
   const outbox = relay.outbox({ user, destination });
   const store = new DeviceStore(user, destination);
 
-  async function join(entry: Entry) {
+  async function joinWelcome(entry: Entry) {
     await store.run((endpoint, s) => {
       if (!s.group || !s.mlsKey || !s.request) throw new Error("No pending pairing");
       endpoint().join_destination(decode(s.group), utf8.encode("relay"), decode(s.mlsKey), entry.sealed);
@@ -87,35 +104,58 @@ export async function openDevice(connection: Connection, user: string, destinati
       delete s.request;
       delete s.requestId;
       delete s.expires;
+      delete s.fingerprint;
       return { result: undefined, save: true };
     });
   }
 
-  async function resumePair(signal?: AbortSignal) {
+  // What the machine answers an earlier version's request with: that
+  // request is dropped, and the page has to pair again.
+  async function outdated(entry: Entry, request: Uint8Array) {
+    if (!await isReload(entry.sealed, request)) return false;
+    await store.run((_client, s) => {
+      delete s.request;
+      delete s.requestId;
+      delete s.expires;
+      delete s.fingerprint;
+      s.cursor = entry.offset.toString();
+      return { result: undefined, save: true };
+    });
+    throw new PairingOutdated();
+  }
+
+  async function resumePair(signal?: AbortSignal, shown?: (fingerprint: string) => void) {
     const state = await store.run((_client, s) => ({ result: {
-      request: s.request, cursor: BigInt(s.cursor), expires: s.expires,
+      request: s.request, cursor: BigInt(s.cursor), expires: s.expires, fingerprint: s.fingerprint,
     } }));
     if (!state.request || !state.expires) throw new Error("No pending pairing");
+    if (state.fingerprint) shown?.(state.fingerprint);
+    const request = decode(state.request);
     if (state.expires * 1000 <= Date.now()) {
       // The machine may have consumed the secret and posted its Welcome
       // before this tab crashed. Only read what the service already kept.
       const page = await outbox.read(state.cursor, 1);
       if (!page.items.length) throw new Error("Pairing secret expired");
-      await join(page.items[0]);
+      await outdated(page.items[0], request);
+      await joinWelcome(page.items[0]);
       return;
     }
     // A lost acceptance reply can only resend these exact saved bytes.
-    await relay.send(destination, decode(state.request));
+    await relay.send(destination, request);
     const timeout = AbortSignal.timeout(Math.max(1, Math.min(2147483647, state.expires * 1000 - Date.now())));
     const until = signal ? AbortSignal.any([timeout, signal]) : timeout;
     for await (const entry of watch(outbox.watch(state.cursor), until)) {
-      await join(entry);
+      // Another device's join, or the reload record for another page's request.
+      if (!isWelcome(entry.sealed) && !(await outdated(entry, request))) continue;
+      await joinWelcome(entry);
       return;
     }
     throw new Error("Outbox closed before Welcome");
   }
 
-  async function pair(input: string, signal?: AbortSignal) {
+  // The first pairing. `shown` is given the fingerprint a machine started
+  // `--confirm` shows: the person compares the two before the keystroke.
+  async function pair(input: string, signal?: AbortSignal, shown?: (fingerprint: string) => void) {
     const token = await invitation(input, destination);
     const requestId = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", decode(token.secret))));
     await store.lock("pair", async () => {
@@ -145,16 +185,107 @@ export async function openDevice(connection: Connection, user: string, destinati
         const device = await store.run((endpoint, s) => ({
           result: { identity: decode(s.identity), key: endpoint().key(), package: endpoint().key_package() }, save: true,
         }));
-        const packet = await registration(token, device.identity, device.key, device.package);
+        const { packet, fingerprint } = await pairingRequest(token, device.identity, device.key, device.package);
         await store.run((_client, s) => {
           s.request = encode(packet);
           s.requestId = requestId;
           s.expires = token.expires;
+          s.fingerprint = fingerprint;
           return { result: undefined, save: true };
         });
       }
-      await resumePair(signal);
+      await resumePair(signal, shown);
     });
+  }
+
+  // The outbox's last offset: a joining device reads what follows it.
+  async function tail() {
+    let at = 0n;
+    for (;;) {
+      let page;
+      try { page = await outbox.read(at, 500); }
+      catch (err) {
+        if (!(err instanceof PlexusFailure) || err.code !== "gap") throw err;
+        const payload: ReadError = err.payload;
+        if (payload.tag !== "gap") throw err;
+        at = payload.val.first - 1n;
+        continue;
+      }
+      if (!page.items.length) return at;
+      at = page.items[page.items.length - 1].offset;
+    }
+  }
+
+  // A further device (PASSKEY-4): given the machine's card, not through the
+  // relay, it asks for a challenge, refuses one the card's key did not
+  // sign, answers it with a touch of the passkey the machine enrolled, and
+  // joins on a Welcome from the card's key alone.
+  async function joinMachine(text: string, signal?: AbortSignal) {
+    const card = parseCard(text);
+    if (card.name !== destination) throw new Error("This card is for another destination");
+    await store.lock("pair", async () => {
+      const device = await store.run((endpoint, s) => {
+        if (s.joined) throw new Error("Device already paired");
+        if (s.admissionKey && (s.admissionKey !== card.key || s.group !== card.group || s.mlsKey !== card.mlsKey)) {
+          throw new Error("Pairing destination changed");
+        }
+        s.admissionKey = card.key;
+        s.group = card.group;
+        s.mlsKey = card.mlsKey;
+        s.admitted = true;
+        return { result: {
+          identity: decode(s.identity), key: new Uint8Array(endpoint().key()),
+          package: new Uint8Array(endpoint().key_package()), from: s.joinFrom,
+        }, save: true };
+      });
+      let from = device.from === undefined ? undefined : BigInt(device.from);
+      if (from === undefined) {
+        const at = from = await tail();
+        await store.run((_client, s) => { s.joinFrom = at.toString(); return { result: undefined, save: true }; });
+      }
+      await relay.send(destination, askRecord(device.key, device.identity));
+      const timeout = AbortSignal.timeout(300000);
+      const until = signal ? AbortSignal.any([timeout, signal]) : timeout;
+      let answered = false;
+      for await (const entry of watch(outbox.watch(from), until)) {
+        const challenged = await openChallenge(entry.sealed, card, device.key);
+        if (challenged && !answered) {
+          const proof = await assertJoin(challenged, joinStatement(challenged.nonce, device.key, card));
+          await relay.send(destination, joinRecord(challenged.nonce, device.package, proof.credentialId,
+            proof.authenticatorData, proof.clientDataJSON, proof.signature));
+          answered = true;
+          continue;
+        }
+        if (!isWelcome(entry.sealed)) continue;
+        const joined = await store.run((endpoint, s) => {
+          try {
+            endpoint().join_destination(decode(card.group), utf8.encode("relay"), decode(card.mlsKey), entry.sealed);
+          } catch (err) {
+            // Another device's Welcome is passed over; one for this device's
+            // key package from any key but the card's is refused.
+            if (/pinned credential or signature key/.test(String(err))) {
+              throw new NotTheMachine("A Welcome not signed by the machine on the card was refused");
+            }
+            return { result: false };
+          }
+          s.joined = true;
+          s.cursor = entry.offset.toString();
+          delete s.joinFrom;
+          return { result: true, save: true };
+        });
+        if (joined) return;
+      }
+      throw new Error("Outbox closed before Welcome");
+    });
+  }
+
+  // This paired device's card, for the next device: from its own pins.
+  async function card() {
+    const pins = await store.run((_client, s) => {
+      if (!s.joined || !s.admissionKey || !s.mlsKey || !s.group) throw new Error("Device has not joined");
+      return { result: { key: s.admissionKey, mlsKey: s.mlsKey, group: s.group } };
+    });
+    return formatCard({ ...pins, name: destination });
   }
 
   async function deliverPending() {
@@ -210,16 +341,24 @@ export async function openDevice(connection: Connection, user: string, destinati
         if (entry.offset > cursor + 1n) await gap(entry.offset);
         const opened = await store.run<Opened | undefined>((endpoint, s) => {
           if (entry.offset <= BigInt(s.cursor)) return { result: undefined };
+          // A Welcome, a challenge or another record of a device's joining:
+          // not this device's to open.
+          if (!isPrivateMessage(entry.sealed)) {
+            s.cursor = entry.offset.toString();
+            return { result: undefined, save: true };
+          }
           const client = endpoint();
           let opened: Uint8Array;
           try { opened = client.open_at(entry.sealed, entry.offset); }
           catch (err) {
-            // This server enrolls one device. Its only post-enrollment commit
-            // removes that leaf. Authenticate the commit before changing state.
+            // A commit adds a further device or removes one. Authenticate it
+            // (from the machine's leaf) before changing state, then ask a
+            // copy whether this device can still seal: a removed one cannot.
             try {
               client.apply_commit_at(entry.sealed, entry.offset);
-              s.joined = false;
               s.cursor = entry.offset.toString();
+              if (stillMember(client)) return { result: undefined, save: true };
+              s.joined = false;
               delete s.pendingText;
               return { result: { removed: true }, save: true };
             } catch { /* A forged or replayed commit cannot change membership. */ }
@@ -317,8 +456,9 @@ export async function openDevice(connection: Connection, user: string, destinati
   }
 
   return {
-    pair, send, flush, follow, connect,
-    resumePair: (signal?: AbortSignal) => store.lock("pair", () => resumePair(signal)),
+    pair, send, flush, follow, connect, card, join: joinMachine,
+    resumePair: (signal?: AbortSignal, shown?: (fingerprint: string) => void) =>
+      store.lock("pair", () => resumePair(signal, shown)),
     history: async () => (await store.history()).map(message => record(user, destination, message)),
     destroy: () => { lifetime.abort(); mounted.destroy(); },
   };

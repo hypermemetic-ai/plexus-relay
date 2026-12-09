@@ -6,6 +6,7 @@ mod device_access;
 pub use device_access::devices;
 #[cfg(test)]
 extern crate self as local_relay;
+pub mod join;
 pub mod pairing;
 mod store;
 #[cfg(test)]
@@ -15,7 +16,10 @@ mod test_group;
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -40,6 +44,8 @@ pub struct LocalRelay {
     identity: [String; 4],
     group: Arc<Group>,
     locus: locus::locus::Locus,
+    /// Started `--confirm`: a first pairing waits for a keystroke here.
+    confirm: Arc<AtomicBool>,
 }
 
 /// The paired group, once the directory holds one: the machine, and a
@@ -66,9 +72,9 @@ impl Group {
 }
 
 /// The serving end over a directory's group, with this daemon's part of its
-/// inbox (pairing and the text API).
-pub(crate) fn machine_of(state: State) -> io::Result<Machine> {
-    Machine::new(state.with_entries(pairing::Pairing))
+/// inbox (pairing, joins and the text API).
+pub(crate) fn machine_of(state: State, confirm: Arc<AtomicBool>) -> io::Result<Machine> {
+    Machine::new(state.with_entries(pairing::Pairing { confirm }))
 }
 
 impl LocalRelay {
@@ -97,6 +103,7 @@ impl LocalRelay {
                 Box::new(locus::terminal::pty::Pty),
                 locus::Programs::load(&dir.join("locus.json"))?,
             ),
+            confirm: Arc::default(),
         };
         relay.paired()?;
         Ok(relay)
@@ -115,9 +122,33 @@ impl LocalRelay {
         let [relay, key, user, destination] = &self.identity;
         store::check_identity(&state, relay, key, user, destination)?;
         let db = store::connect(&self.dir)?;
-        let machine = machine_of(state)?;
+        let machine = machine_of(state, self.confirm.clone())?;
         *self.group.lock() = Some((machine.clone(), db));
         Ok(Some(machine))
+    }
+
+    /// Hold each first pairing for a keystroke at the machine (`--confirm`):
+    /// [`LocalRelay::confirm`] shows it and takes the keystroke.
+    pub fn confirming(self) -> Self {
+        self.confirm.store(true, Ordering::SeqCst);
+        self
+    }
+
+    /// Show each first pairing that waits by its fingerprint (`say`), and
+    /// add it only when the next line is `y`. Ends when `lines` does.
+    pub async fn confirm(
+        &self,
+        lines: impl futures::Stream<Item = String> + Unpin,
+        say: impl FnMut(&str),
+    ) -> io::Result<()> {
+        let machine = loop {
+            match self.paired()? {
+                Some(machine) => break machine,
+                None => sleep(Duration::from_millis(200)).await,
+            }
+        };
+        let db = store::connect(&self.dir)?;
+        pairing::confirm(&machine, &db, lines, say).await
     }
 
     /// The machine-key listener and sealed sessions share the same PTYs.
@@ -191,17 +222,9 @@ impl LocalRelay {
     /// A device's session, served as its key, with locus's writes gated on
     /// that device's permission. A member with no device row has no session.
     fn serve(&self, link: Link, served: &mut JoinSet<io::Result<()>>) {
-        let principal = link.principal;
-        if device_access::writable(&self.group, &principal).is_none() {
-            return;
+        if let Some(session) = serve_device(&self.group, &self.locus, link) {
+            served.spawn(session);
         }
-        let group = self.group.clone();
-        let device = principal.clone();
-        let server = paired_server(
-            self.locus
-                .with_write_access(move || device_access::writable(&group, &device) == Some(true)),
-        );
-        served.spawn(server.serve_as(link.channel, Caller::new(principal)));
     }
 
     /// Dial again after loss or refusal. A stable connection resets the backoff.
@@ -220,6 +243,23 @@ impl LocalRelay {
             backoff = (backoff * 2).min(Duration::from_secs(5));
         }
     }
+}
+
+/// One device's session, as its own key: `None` for a member with no
+/// device row. Each device has its own row, so its own permission.
+pub(crate) fn serve_device(
+    group: &Arc<Group>,
+    locus: &locus::locus::Locus,
+    link: Link,
+) -> Option<impl std::future::Future<Output = io::Result<()>> + Send + 'static> {
+    let principal = link.principal;
+    device_access::writable(group, &principal)?;
+    let group = group.clone();
+    let device = principal.clone();
+    let server = paired_server(
+        locus.with_write_access(move || device_access::writable(&group, &device) == Some(true)),
+    );
+    Some(async move { server.serve_as(link.channel, Caller::new(principal)).await })
 }
 
 /// The door's client, once the handshake has made it: the machine posts
@@ -329,6 +369,7 @@ pub(crate) mod testing {
             store::open(dir, OPEN_WAIT, false)
                 .unwrap()
                 .expect("a group"),
+            Arc::default(),
         )
         .unwrap()
     }
