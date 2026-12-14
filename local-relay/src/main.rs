@@ -26,7 +26,7 @@ locus approve-join [--data DIR]
 locus devices | audit [--destination NAME]
 locus watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
 locus share DEVICE --mode clipboard|file < input
-locus desktop [DEVICE] [--mode off|view|control|admin] [--destination NAME]
+locus desktop [DEVICE] [--mode off|view|control|admin|observations|observe|changes|recall|no-observe|no-changes|no-recall] [--destination NAME]
 All commands accept --data DIR. Connect and resume use its saved computer key.";
 
 fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {

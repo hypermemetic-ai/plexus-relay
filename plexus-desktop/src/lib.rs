@@ -15,6 +15,7 @@ compile_error!("Provider must match the target OS");
 #[cfg(all(feature = "linux", target_os = "linux"))]
 #[path = "video.rs"]
 mod external;
+mod observations;
 #[cfg(any(
     all(feature = "windows", windows),
     all(feature = "macos", target_os = "macos")
@@ -320,6 +321,7 @@ struct Grant {
 
 #[derive(Clone)]
 pub struct Policy {
+    hub: observations::Hub,
     pub(crate) socket: std::path::PathBuf,
     slot: Arc<tokio::sync::Semaphore>,
     grant: watch::Sender<Option<Grant>>,
@@ -328,6 +330,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            hub: Default::default(),
             socket: Default::default(),
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             grant: watch::channel(None).0,
@@ -361,6 +364,9 @@ impl Policy {
 
     /// End any live control session on downgrade, or all access on removal.
     pub fn revoke(&self, principal: &str, control_only: bool) {
+        if !control_only {
+            let _ = self.hub.set(principal, "off");
+        }
         self.grant.send_if_modified(|current| {
             if current
                 .as_ref()
@@ -402,6 +408,13 @@ impl Policy {
         mode: String,
         permission: impl FnOnce() -> Option<bool>,
     ) -> Result<String, AccessError> {
+        if !matches!(
+            mode.as_str(),
+            "status" | "view" | "control" | "admin" | "off"
+        ) {
+            permission().ok_or(AccessError::UnknownDevice)?;
+            return self.hub.set(&principal, &mode);
+        }
         let grants = &self.grant;
         let mut result = Err(AccessError::UnknownDevice);
         grants.send_if_modified(|current| {
@@ -423,6 +436,7 @@ impl Policy {
                     false
                 }
                 "off" => {
+                    let _ = self.hub.set(&principal, "off");
                     result = Ok(mode);
                     if mine.is_none() {
                         return false;
@@ -509,6 +523,21 @@ pub mod desktop {
         pub permission: String,
     }
 
+    pub struct Frame {
+        pub revision: u64,
+        pub age_ms: u64,
+        pub width: u32,
+        pub height: u32,
+        pub source_width: u32,
+        pub source_height: u32,
+        pub jpeg_base64: String,
+    }
+    pub struct Change {
+        pub revision: u64,
+        pub source_width: u32,
+        pub source_height: u32,
+    }
+
     pub struct Answer {
         pub request: String,
         pub mode: String,
@@ -529,6 +558,44 @@ pub mod desktop {
     impl Desktop {
         pub(crate) fn new(context: Option<Context>) -> Self {
             Self { context }
+        }
+
+        /// Wait for a fresh sample from the selected native desktop.
+        pub async fn snapshot(&self) -> Result<Frame, DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            let mut subscription = ctx.policy.hub.subscribe(ctx, "observe")?;
+            tokio::time::timeout(Duration::from_secs(45), subscription.next())
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.frame())
+                .ok_or(DesktopError::Unavailable)
+        }
+
+        /// Send the newest changed frame, coalescing updates for slow readers.
+        pub fn observe(&self) -> Result<impl Stream<Item = Frame>, DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            let sub = ctx.policy.hub.subscribe(ctx, "observe")?;
+            Ok(stream::unfold(sub, |mut sub| async move {
+                let frame = sub.next().await?.frame();
+                Some((frame, sub))
+            }))
+        }
+
+        /// Changes carry geometry and revision only, never screen contents.
+        pub fn changes(&self) -> Result<impl Stream<Item = Change>, DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            let sub = ctx.policy.hub.subscribe(ctx, "changes")?;
+            Ok(stream::unfold(sub, |mut sub| async move {
+                let event = sub.next().await?.change();
+                Some((event, sub))
+            }))
+        }
+
+        /// Latest retained sample at least ago_ms old, scoped to this grant.
+        pub fn recall(&self, ago_ms: u32) -> Result<Option<Frame>, DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            ctx.policy.hub.recall(ctx, ago_ms)
         }
 
         /// The node identifies the caller from the sealed channel alone.
@@ -615,6 +682,7 @@ pub mod desktop {
                     None,
                 )
             };
+            let hub = ctx.policy.hub.clone();
             let mut closed = ctx.closed.clone();
             let (tx, rx) = mpsc::channel(1);
             tokio::spawn(async move {
@@ -630,7 +698,7 @@ pub mod desktop {
                 let service = async {
                     if let Ok(link) = listener.link().await {
                         if let Err(error) = source
-                            .serve(link.channel, control, video, slot.clone())
+                            .serve(link.channel, control, video, slot.clone(), hub)
                             .await
                         {
                             eprintln!("locus desktop session ended ({error})");
