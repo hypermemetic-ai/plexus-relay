@@ -1,5 +1,40 @@
 #![doc = include_str!("../README.md")]
+#[cfg(any(
+    not(any(feature = "linux", feature = "macos", feature = "windows")),
+    all(feature = "linux", any(feature = "macos", feature = "windows")),
+    all(feature = "macos", feature = "windows")
+))]
+compile_error!("Select exactly one desktop provider: linux (default), macos or windows");
+
+#[cfg(any(
+    all(feature = "macos", not(target_os = "macos")),
+    all(feature = "windows", not(windows)),
+    all(feature = "linux", not(target_os = "linux"))
+))]
+compile_error!("Provider must match the target OS");
+#[cfg(all(feature = "linux", target_os = "linux"))]
+#[path = "video.rs"]
+mod external;
+#[cfg(any(
+    all(feature = "windows", windows),
+    all(feature = "macos", target_os = "macos")
+))]
+mod platform;
+#[path = "physical.rs"]
 mod video;
+#[cfg(all(feature = "linux", target_os = "linux"))]
+mod wayland;
+#[cfg(all(feature = "linux", target_os = "linux"))]
+mod x11;
+
+/// The provider selected for this locus build.
+pub const PROVIDER: &str = if cfg!(feature = "linux") {
+    "linux"
+} else if cfg!(feature = "macos") {
+    "macos"
+} else {
+    "windows"
+};
 use futures::StreamExt;
 use plexus::PeerInterface;
 use plexus::Transport;
@@ -30,7 +65,9 @@ fn settings(path: &std::path::Path) -> anyhow::Result<(RTCConfiguration, bool)> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e.into()),
     };
-    let mut ice: Ice = serde_json::from_slice(&raw)?;
+    let ice: Ice = serde_json::from_slice(&raw)?;
+    #[cfg(unix)]
+    let mut ice = ice;
     anyhow::ensure!(matches!(
         ice.ice_transport_policy,
         RTCIceTransportPolicy::All | RTCIceTransportPolicy::Relay
@@ -44,37 +81,42 @@ fn settings(path: &std::path::Path) -> anyhow::Result<(RTCConfiguration, bool)> 
         );
     }
     if ice.turn_rest {
-        use std::os::unix::fs::PermissionsExt;
-        let file = std::fs::File::open(path.with_file_name("turn.secret"))?;
-        anyhow::ensure!(file.metadata()?.permissions().mode() & 0o077 == 0);
-        let secret = std::io::read_to_string(file)?;
-        let secret = secret.trim_end();
-        anyhow::ensure!(secret.len() >= 32);
-        let mut issued = false;
-        for server in &mut ice.ice_servers {
-            anyhow::ensure!(server.username.is_empty() && server.credential.is_empty());
-            if server
-                .urls
-                .iter()
-                .any(|u| u.starts_with("turn:") || u.starts_with("turns:"))
-            {
-                anyhow::ensure!(
-                    server
-                        .urls
-                        .iter()
-                        .all(|u| u.starts_with("turn:") || u.starts_with("turns:"))
-                );
-                let expires = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_secs()
-                    + 300;
-                let nonce = getrandom::u64().map_err(|_| anyhow::anyhow!("rng"))?;
-                server.username = format!("{expires}:{nonce:016x}");
-                server.credential = password(secret.as_bytes(), &server.username);
-                issued = true;
+        #[cfg(windows)]
+        anyhow::bail!("TURN signing secrets require Unix owner-only storage");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::File::open(path.with_file_name("turn.secret"))?;
+            anyhow::ensure!(file.metadata()?.permissions().mode() & 0o077 == 0);
+            let secret = std::io::read_to_string(file)?;
+            let secret = secret.trim_end();
+            anyhow::ensure!(secret.len() >= 32);
+            let mut issued = false;
+            for server in &mut ice.ice_servers {
+                anyhow::ensure!(server.username.is_empty() && server.credential.is_empty());
+                if server
+                    .urls
+                    .iter()
+                    .any(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+                {
+                    anyhow::ensure!(
+                        server
+                            .urls
+                            .iter()
+                            .all(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+                    );
+                    let expires = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_secs()
+                        + 300;
+                    let nonce = getrandom::u64().map_err(|_| anyhow::anyhow!("rng"))?;
+                    server.username = format!("{expires}:{nonce:016x}");
+                    server.credential = password(secret.as_bytes(), &server.username);
+                    issued = true;
+                }
             }
+            anyhow::ensure!(issued);
         }
-        anyhow::ensure!(issued);
     }
     Ok((
         RTCConfiguration {
@@ -87,6 +129,7 @@ fn settings(path: &std::path::Path) -> anyhow::Result<(RTCConfiguration, bool)> 
 }
 
 // coturn REST uses the base64 HMAC-SHA1 of the full expiring username.
+#[cfg(unix)]
 fn password(secret: &[u8], name: &str) -> String {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use hmac::{Hmac, Mac};
@@ -552,6 +595,9 @@ pub mod desktop {
             let config = configuration(&path.with_file_name("desktop-ice.json"))
                 .map_err(|_| DesktopError::Unavailable)?;
             let native = sdp.lines().any(|line| line.starts_with("m=video "));
+            if !native && source.requires_video() {
+                return Err(DesktopError::Unavailable);
+            }
             let label = if native { "desktop-input/1" } else { "rfb" };
             let (listener, offers) =
                 raw_listener(&ctx.principal, config, label).map_err(|_| DesktopError::Denied)?;
@@ -572,7 +618,7 @@ pub mod desktop {
             let mut closed = ctx.closed.clone();
             let (tx, rx) = mpsc::channel(1);
             tokio::spawn(async move {
-                let _slot = slot;
+                let slot = Arc::new(slot);
                 let signal = async {
                     futures::pin_mut!(answers);
                     if let Some(sdp) = answers.next().await
@@ -583,7 +629,12 @@ pub mod desktop {
                 };
                 let service = async {
                     if let Ok(link) = listener.link().await {
-                        let _ = source.serve(link.channel, control, video).await;
+                        if let Err(error) = source
+                            .serve(link.channel, control, video, slot.clone())
+                            .await
+                        {
+                            eprintln!("locus desktop session ended ({error})");
+                        }
                     }
                 };
                 tokio::select! {

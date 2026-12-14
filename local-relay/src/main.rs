@@ -5,14 +5,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod public_host;
 mod terminal_cli;
 
+#[cfg(unix)]
 use agent_terminal::AgentTerminal;
 use plexus::PeerInterface;
 use plexus::tls::Identity;
 use plexus_locus::{Locus, devices::Devices, join, pairing};
 
 const USAGE: &str = "\
+locus connect --name NAME [--origin URL --server-key PIN]
+locus resume --name NAME [--origin URL --server-key PIN]
 locus pair --name NAME [--origin http://localhost:PORT]
 locus --destination NAME --server-key PIN --user PERSON --url wss://HOST:PORT [--confirm]
 locus card [--destination NAME]
@@ -23,7 +27,7 @@ locus devices | audit [--destination NAME]
 locus watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
 locus share DEVICE --mode clipboard|file < input
 locus desktop [DEVICE] [--mode off|view|control|admin] [--destination NAME]
-All commands accept --data DIR and --key-file FILE.";
+All commands accept --data DIR. Connect and resume use its saved computer key.";
 
 fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {
     if let Some(file) = explicit {
@@ -55,6 +59,13 @@ fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
+    if std::env::args_os()
+        .skip(1)
+        .eq([std::ffi::OsString::from("--desktop-provider")])
+    {
+        println!("{}", plexus_desktop::PROVIDER);
+        return Ok(());
+    }
     let usage = || io::Error::new(io::ErrorKind::InvalidInput, USAGE);
     let mut args = std::env::args_os().skip(1).peekable();
     let command = args
@@ -73,7 +84,9 @@ async fn main() -> io::Result<()> {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
         }
-        "" | "pair" | "audit" | "devices" | "card" | "approve-join" => String::new(),
+        "" | "connect" | "resume" | "pair" | "audit" | "devices" | "card" | "approve-join" => {
+            String::new()
+        }
         _ => return Err(usage()),
     };
     let mut options = HashMap::new();
@@ -93,6 +106,7 @@ async fn main() -> io::Result<()> {
             || flag == "--destination" && command != "pair"
             || match command {
                 "" => matches!(flag, "--server-key" | "--user" | "--url"),
+                "connect" | "resume" => matches!(flag, "--origin" | "--server-key" | "--name"),
                 "pair" => matches!(flag, "--origin" | "--name"),
                 "run" => flag == "--cwd",
                 "share" | "desktop" => flag == "--mode",
@@ -109,21 +123,23 @@ async fn main() -> io::Result<()> {
     }
     let get = |name: &str| options.get(OsStr::new(name)).filter(|v| !v.is_empty());
     let text = |name: &str| get(name).and_then(|v| v.to_str()).ok_or_else(usage);
-    let flag = if command == "pair" {
+    let flag = if matches!(command, "pair" | "connect" | "resume") {
         "--name"
     } else {
         "--destination"
     };
     let name = get(flag).map(|_| text(flag)).transpose()?;
     if name.is_some_and(|n| !plexus::ContextKeys::valid_value(n))
-        || matches!(command, "" | "pair") && name.is_none()
+        || matches!(command, "" | "pair" | "connect" | "resume") && name.is_none()
     {
         return Err(usage());
     }
     let dir = if let Some(dir) = get("--data") {
         PathBuf::from(dir)
     } else {
-        let home = std::env::var_os("HOME").ok_or_else(usage)?;
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .ok_or_else(usage)?;
         let root = PathBuf::from(home).join(".local/share/simple-relay");
         // Encode the name as a single filesystem component, including "." and "..".
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -132,6 +148,35 @@ async fn main() -> io::Result<()> {
             None => terminal_cli::running(&root)?,
         }
     };
+    if matches!(command, "connect" | "resume") {
+        if options.contains_key(OsStr::new("--key-file"))
+            || options.contains_key(OsStr::new("--destination"))
+        {
+            return Err(usage());
+        }
+        let origin = get("--origin")
+            .map(|_| text("--origin"))
+            .transpose()?
+            .unwrap_or("https://app2.menger.sh");
+        let pin = match get("--server-key") {
+            Some(_) => text("--server-key")?,
+            None if origin == "https://app2.menger.sh" => option_env!("MENGER_PUBLIC_PIN")
+                .ok_or_else(|| {
+                    io::Error::other("Build with MENGER_PUBLIC_PIN or supply --server-key PIN")
+                })?,
+            None => return Err(usage()),
+        };
+        if pin.len() != 68
+            || !pin.starts_with("key:")
+            || !pin[4..].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(usage());
+        }
+        local_identity(&dir, None, command == "connect")?;
+        return public_host::run(&dir, name.unwrap(), origin, pin, command == "connect")
+            .await
+            .map_err(io::Error::other);
+    }
     if command == "approve-join" {
         println!("{}", join::approve(&dir)?);
         return Ok(());
@@ -145,6 +190,13 @@ async fn main() -> io::Result<()> {
     if !matches!(command, "pair" | "") {
         let conn = terminal_cli::connect(&dir, &me).await?;
         match command {
+            #[cfg(windows)]
+            "run" | "join" => {
+                return Err(io::Error::other(
+                    "Native terminal sessions are unavailable on Windows.",
+                ));
+            }
+            #[cfg(unix)]
             "run" | "join" => {
                 let client = AgentTerminal::client(conn);
                 let id = if command == "run" {

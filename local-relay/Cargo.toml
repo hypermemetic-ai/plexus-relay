@@ -19,7 +19,16 @@ path = "src/bin/locus.rs"
 name = "relay"
 path = "src/bin/relay.rs"
 
+[features]
+default = ["linux"]
+linux = ["plexus-desktop/linux"]
+macos = ["plexus-desktop/macos"]
+windows = ["plexus-desktop/windows"]
+
 [dependencies]
+plexus-agent-terminal = { path = "../../agent-terminal" }
+tokio-tungstenite = { version="0.30", features=["rustls-tls-webpki-roots"] }
+hex = "0.4"
 aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
@@ -29,8 +38,8 @@ ed25519-dalek = "2"
 futures = "0.3"
 getrandom = "0.4"
 hkdf = "0.12"
-plexus-desktop = { path = "../plexus-desktop" }
-plexus-agent-terminal = { path = "../../agent-terminal" }
+plexus-desktop = { path = "../plexus-desktop", default-features = false }
+
 plexus-rpc = { path = "../../plexus", features = ["tls"] }
 # The sealed channel (LTRANSPORT-11): the group, its cursor, the queue and the
 # serving role. Until LTRANSPORT-14 these are paths, and the endpoint is the
@@ -41,14 +50,14 @@ plexus-transport-mls = { path = "../../../plexus-transport-LTRANSPORT-9/crates/p
 # A passkey's registration and assertions over a challenge that names its
 # purpose (PASSKEY-2): the machine's verifier.
 plexus-credentials = { path = "../../plexus-credentials", default-features = false, features = ["passkey"] }
-rustix = { version = "1", features = ["termios"] }
+
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 plexus-relay = { path = ".." }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 url = "2"
 plexus-transport-webrtc = { path = "../../plexus/webrtc" }
 
@@ -62,3 +71,10 @@ webauthn-rs-core = "=0.5.4"
 portable-pty = "0.9"
 serde_cbor_2 = "0.13"
 tokio = { version = "1", features = ["io-util", "net", "process", "rt-multi-thread"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["termios"] }
+
+[target.'cfg(any(target_os="macos",windows))'.dependencies]
+# The WebAuthn verifier needs OpenSSL. Link it into the host distribution.
+openssl = { version="0.10", features=["vendored"] }

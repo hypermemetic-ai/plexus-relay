@@ -35,8 +35,17 @@ Derive the principal from the authenticated connection. Keep the watch sender un
 
 Only the local owner issues grants through `Policy::access`. View and control expire after 15 minutes. Admin allows new 15-minute sessions until revoked or the process exits. Call `Policy::revoke(key, true)` on downgrade and `Policy::revoke(key, false)` on removal to stop affected streams immediately. Replacing the grant also discards pending transfers.
 
-## Linux screen provider
+## Screen providers
 
-The service connects to a private `desktop.sock` under the policy directory or starts the executable configured by the operator in `RELAY_DESKTOP_PROVIDER`. The provider handles OS consent. The browser cannot pick a provider command. The existing Linux adapter requires Unix sockets. Native Windows and macOS capture adapters are separate work.
+Build with exactly one Cargo feature matching the target. Linux is the default. For other platforms use `--no-default-features --features macos` or `--no-default-features --features windows`.
 
-Run `cargo test --locked -p plexus-desktop` from the workspace. The paired Chromium suite in `check/desktop.test.mjs` uses a simulated screen.
+| Target | Source | Control |
+| --- | --- | --- |
+| Linux X11 | X11 root window | XTest |
+| Linux Wayland | Portal-selected stream via PipeWire and system GStreamer | RemoteDesktop portal |
+| macOS | Primary display with Screen Recording permission | Accessibility permission |
+| Windows | Primary display in the interactive session | Interactive session input |
+
+Native capture encodes VP8 in the Locus process. Linux operators can still configure an external provider with `RELAY_DESKTOP_PROVIDER` or a private `desktop.sock` under the policy directory. These take precedence. Failure or refusal ends the request without switching screens.
+
+Run `cargo test --locked -p plexus-desktop` from the workspace. The paired Chromium suite in `check/desktop.test.mjs` uses a simulated screen. See `menger-layers/installer/native.md` for single-platform release builds.
