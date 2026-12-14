@@ -5,7 +5,7 @@ import { SimpleRelayClient } from "./simple-relay.plexus.ts";
 import type { Entry, ReadError } from "./outbox.plexus.ts";
 import {
   PairingOutdated, askRecord, assertJoin, decode, encode, formatCard, invitation, isPrivateMessage, isReload,
-  isWelcome, joinRecord, joinStatement, openChallenge, pairingRequest, parseCard, NotTheMachine,
+  isWelcome, joinRecord, joinStatement, openChallenge, type PromptRegistration, pairingRequest, parseCard, NotTheMachine,
 } from "./pairing.ts";
 import { isChannelPacket, openLocal } from "./channel.ts";
 import { DeviceStore, type StoredMessage } from "./storage.ts";
@@ -162,7 +162,7 @@ export async function openDevice(connection: Connection, user: string, destinati
   // A reservation can pin a destination. Verify its pin
   // before saving the invitation or opening a WebAuthn prompt. Interactive
   // pairing keeps its local confirmation callback.
-  async function pair(input: string, signal?: AbortSignal, confirmation?: string | ((fingerprint: string) => void), localName?: string) {
+  async function pair(input: string, signal?: AbortSignal, confirmation?: string | ((fingerprint: string) => void), localName?: string, prompt?: PromptRegistration) {
     const token = await invitation(input, destination);
     const shown = typeof confirmation === "function" ? confirmation : undefined;
     const reserved = typeof confirmation === "string";
@@ -195,7 +195,7 @@ export async function openDevice(connection: Connection, user: string, destinati
         const device = await store.run((endpoint, s) => ({
           result: { identity: decode(s.identity), key: endpoint().key(), package: endpoint().key_package() }, save: true,
         }));
-        const { packet, fingerprint } = await pairingRequest(token, device.identity, device.key, device.package, localName, undefined, signal);
+        const { packet, fingerprint } = await pairingRequest(token, device.identity, device.key, device.package, localName, undefined, signal, prompt);
         await store.run((_client, s) => {
           s.request = encode(packet);
           s.requestId = requestId;
@@ -230,7 +230,7 @@ export async function openDevice(connection: Connection, user: string, destinati
   // relay, it asks for a challenge, refuses one the card's key did not
   // sign, registers a fresh passkey (legacy cards use an assertion), and
   // joins on a Welcome from the card's key alone.
-  async function joinMachine(text: string, signal?: AbortSignal, approval?: {name:string; secret:string; hardware?:boolean}) {
+  async function joinMachine(text: string, signal?: AbortSignal, approval?: {name:string; secret:string; hardware?:boolean}, prompt?: PromptRegistration) {
     const card = parseCard(text);
     if (card.name !== destination) throw new Error("This card is for another destination");
     await store.lock("pair", async () => {
@@ -268,7 +268,7 @@ export async function openDevice(connection: Connection, user: string, destinati
             const {packet} = await pairingRequest({
               ...card, fingerprint, expires: challenged.expires, origin: location.origin,
               secret: approval.secret, hardware: approval.hardware,
-            }, device.identity, device.key, device.package, approval.name, {nonce: challenged.nonce, statement}, until);
+            }, device.identity, device.key, device.package, approval.name, {nonce: challenged.nonce, statement}, until, prompt);
             await relay.send(destination, packet);
           } else {
             const proof = await assertJoin(challenged, statement);

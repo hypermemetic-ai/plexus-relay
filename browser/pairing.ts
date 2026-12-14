@@ -132,9 +132,11 @@ export async function confirmFingerprint(deviceKey: Uint8Array, credentialId: Ui
  * challenge("machine-pair", SHA-256(machine's MLS key) || group || key package),
  * sealed under the invitation's secret. Also its confirmation fingerprint.
  */
+export type PromptRegistration = (create: () => Promise<Credential | null>, expires: number, signal?: AbortSignal) => Promise<Credential | null>;
+
 export async function pairingRequest(
   token: Invitation, identity: Uint8Array, deviceKey: Uint8Array, keyPackage: Uint8Array,
-  localName?: string, join?: { nonce: Uint8Array; statement: Uint8Array }, signal?: AbortSignal,
+  localName?: string, join?: { nonce: Uint8Array; statement: Uint8Array }, signal?: AbortSignal, prompt?: PromptRegistration,
 ): Promise<{ packet: Uint8Array<ArrayBuffer>; fingerprint: string }> {
   if (join && (!localName || decode(token.secret).length !== 32)) throw new Error("Missing local approval or name");
   if (localName !== undefined && (!localName || localName.trim() !== localName || [...localName].length > 64 ||
@@ -145,15 +147,17 @@ export async function pairingRequest(
   // A new user handle prevents a resident credential overwriting another
   // device or an account passkey at this same WebAuthn relying party.
   const userId = localName ? crypto.getRandomValues(new Uint8Array(32)) : fingerprint;
-  const credential = await navigator.credentials.create({ signal, publicKey: {
+  const digest = await challenge(join ? "machine-join" : "machine-pair", statement);
+  const create = () => navigator.credentials.create({ signal, publicKey: {
     rp: { id: location.hostname, name: "Local relay" },
     user: { id: userId, name: localName ?? token.name, displayName: localName ?? token.name },
-    challenge: await challenge(join ? "machine-join" : "machine-pair", statement),
+    challenge: digest,
     pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
     authenticatorSelection: { userVerification: "required" },
     attestation: token.hardware ? "direct" : "none",
     timeout: Math.min(120000, token.expires * 1000 - Date.now()),
   }});
+  const credential = await (prompt ? prompt(create, token.expires * 1000, signal) : create());
   if (!(credential instanceof PublicKeyCredential) ||
       !(credential.response instanceof AuthenticatorAttestationResponse)) throw new Error("Registration cancelled");
   const response = credential.response;
