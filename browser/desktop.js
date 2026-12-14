@@ -13,6 +13,8 @@ export async function openDesktop(target, { mode, exchange, signal, rtc = {}, na
   const video = native ? document.createElement("video") : null;
   const live = await openDataChannel({
     label: native ? "desktop-input/1" : "rfb", rtc, signal, timeout: 80000,
+    // Give the receiver room for short decode and packet timing variations.
+    videoBufferMs: 30,
     onVideo: native ? track => { video.srcObject = new MediaStream([track]); void video.play().catch(() => {}); } : undefined,
     async exchange(sdp, ended) {
       const answer = await exchange({ request, mode, sdp }, ended);
@@ -93,9 +95,12 @@ function diagnostics(target, channel, live, control) {
     }
     const video = target.querySelector("video");
     if (video) {
-      let id;
-      const present = () => {
+      let id, previous;
+      const present = (_, {presentedFrames}) => {
         if (signal.aborted) return;
+        // The compositor may submit several frames between JS callbacks.
+        if (previous != null) draws += Math.max(0, presentedFrames - previous - 1);
+        previous = presentedFrames;
         draw();
         id = video.requestVideoFrameCallback(present);
       };

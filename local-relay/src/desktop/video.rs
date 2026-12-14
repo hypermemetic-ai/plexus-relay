@@ -111,6 +111,32 @@ impl Screen {
     }
 }
 
+const FRAME_PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+// Keep RTP timestamps on the 60 Hz grid despite timer and capture jitter.
+// After a missed period restart from the current frame without catching up.
+fn frame_time(scheduled: Instant, start: Instant) -> (Instant, bool) {
+    if start.saturating_duration_since(scheduled) < FRAME_PERIOD {
+        (scheduled, true)
+    } else {
+        (start, false)
+    }
+}
+
+#[test]
+fn frame_clock_absorbs_jitter_and_resets_after_a_pause() {
+    let first = Instant::now();
+    let mut next = first;
+    for _ in 0..60 {
+        let (stamp, moving) = frame_time(next, next + Duration::from_millis(2));
+        assert!(moving);
+        next = stamp + FRAME_PERIOD;
+    }
+    assert!((next - first).abs_diff(Duration::from_secs(1)) < Duration::from_micros(1));
+    let resume = next + Duration::from_millis(500);
+    assert_eq!(frame_time(next, resume), (resume, false));
+}
+
 // A latest-image buffer coalesces updates while a frame is being encoded.
 // Never accumulate a queue of old screen contents behind a slow link.
 async fn encode(screen: &Screen, mut track: Video, measure: bool) -> anyhow::Result<()> {
@@ -131,12 +157,14 @@ async fn encode(screen: &Screen, mut track: Video, measure: bool) -> anyhow::Res
             "-i",
             "pipe:0",
             "-an",
+            "-filter_threads",
+            "2",
             "-c:v",
             "libvpx",
             "-deadline",
             "realtime",
             "-cpu-used",
-            "8",
+            "12",
             "-threads",
             "4",
             "-lag-in-frames",
@@ -175,7 +203,8 @@ async fn encode(screen: &Screen, mut track: Video, measure: bool) -> anyhow::Res
             let _ = timeout(Duration::from_millis(500), screen.changed.notified()).await;
         }
         let start = Instant::now();
-        next = tokio::time::Instant::now() + Duration::from_micros(16667);
+        let (timestamp, moving) = frame_time(next.into_std(), start);
+        next = (timestamp + FRAME_PERIOD).into();
         frame.clone_from(&*screen.pixels.lock().await);
         raw.write_all(&frame).await?;
         if first {
@@ -192,8 +221,13 @@ async fn encode(screen: &Screen, mut track: Video, measure: bool) -> anyhow::Res
         if let Some(m) = &mut meter {
             m.record(len, start.elapsed());
         }
+        // Pace motion packets independently of how compressible a frame is.
+        // A solitary input update should go out immediately.
+        if moving {
+            sleep_until((timestamp + Duration::from_millis(9)).into()).await;
+        }
         let send = Instant::now();
-        track.write(data.into(), start).await?;
+        track.write(data.into(), timestamp).await?;
         if let Some(m) = &mut transmit {
             m.record(len, send.elapsed());
         }
@@ -220,9 +254,14 @@ pub(super) async fn run(
         ..
     } = dc;
     let capture = async {
+        let mut meter = measure.then(|| Meter::new("capture"));
         let mut buf = Vec::new();
         loop {
+            let start = Instant::now();
             screen.update(&mut reader, &mut buf).await?;
+            if let Some(m) = &mut meter {
+                m.record(0, start.elapsed());
+            }
             writer.lock().await.write_all(&screen.request(true)).await?;
         }
     };
