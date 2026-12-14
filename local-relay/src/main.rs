@@ -254,7 +254,12 @@ fn prompt(label: &str) -> io::Result<String> {
 
 async fn setup_desktop(conn: plexus::Connection) -> io::Result<()> {
     let owner = Devices::client(conn);
-    let devices = owner.list().await.map_err(io::Error::other)?;
+    // List rows may include a user-supplied label after a tab. Only the
+    // authenticated public key identifies the browser being granted access.
+    let devices: Vec<String> = owner.list().await.map_err(io::Error::other)?
+        .into_iter()
+        .map(|row| row.split_once('\t').map_or(row.as_str(), |(key, _)| key).to_owned())
+        .collect();
     if devices.is_empty() {
         return Err(io::Error::other("Pair a device first."));
     }
