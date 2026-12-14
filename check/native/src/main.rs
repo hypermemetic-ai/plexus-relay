@@ -42,6 +42,55 @@ fn main() -> Result<()> {
     win.set_position(130, 130);
     let marker = 0xf421ef;
     paint(&mut win, marker, 65)?;
+    // Locus owns capture and injection on one blocking worker. The test
+    // window belongs on the main thread and acknowledges each event.
+    let (requests, receive) = std::sync::mpsc::channel();
+    let (respond, responses) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        exercise(|step| {
+            requests.send(step)?;
+            responses.recv()?
+        })
+    });
+    for step in receive {
+        let result = observe(&mut win, marker, step);
+        respond
+            .send(result)
+            .map_err(|_| anyhow::anyhow!("worker stopped"))?;
+    }
+    worker.join().expect("provider worker panicked")
+}
+
+enum Step {
+    Move,
+    Press,
+    Release,
+    KeyDown,
+    Close,
+}
+fn observe(win: &mut Window, marker: u32, step: Step) -> Result<()> {
+    let closing = matches!(step, Step::Close);
+    paint(
+        win,
+        if closing { 0x00ba32 } else { marker },
+        if closing { 20 } else { 10 },
+    )?;
+    match step {
+        Step::Move => {
+            let (mx, my) = win
+                .get_mouse_pos(minifb::MouseMode::Discard)
+                .ok_or_else(|| anyhow::anyhow!("pointer outside test window"))?;
+            println!("Pointer reached window at {mx},{my}");
+        }
+        Step::Press => ensure!(win.get_mouse_down(MouseButton::Left), "click missing"),
+        Step::Release => ensure!(!win.get_mouse_down(MouseButton::Left), "release missing"),
+        Step::KeyDown => ensure!(win.is_key_down(Key::K), "K keydown missing"),
+        Step::Close => ensure!(!win.is_key_down(Key::K), "lease left key down"),
+    }
+    Ok(())
+}
+
+fn exercise(observe: impl Fn(Step) -> Result<()>) -> Result<()> {
     let mut view = Desktop::new(false)?;
     let (x, y) = target(&mut view)?;
     ensure!(view.pointer(x, y, 1).is_err());
@@ -50,24 +99,15 @@ fn main() -> Result<()> {
     println!("Capture and view-only checks passed");
     let mut input = Desktop::new(true)?;
     input.pointer(x, y, 0)?;
-    paint(&mut win, marker, 10)?;
-    let (mx, my) = win
-        .get_mouse_pos(minifb::MouseMode::Discard)
-        .ok_or_else(|| anyhow::anyhow!("pointer outside test window"))?;
-    println!("Pointer reached window at {mx},{my}");
+    observe(Step::Move)?;
     input.pointer(x, y, 1)?;
-    paint(&mut win, marker, 10)?;
-    ensure!(win.get_mouse_down(MouseButton::Left), "click missing");
+    observe(Step::Press)?;
     input.pointer(x, y, 0)?;
-    paint(&mut win, marker, 10)?;
-    ensure!(!win.get_mouse_down(MouseButton::Left), "release missing");
-    // minifb 0.28 inverts the Cocoa active flag. Verify focus by observing K below.
+    observe(Step::Release)?;
     input.key(0x6b, true)?;
-    paint(&mut win, marker, 10)?;
-    ensure!(win.is_key_down(Key::K), "K keydown missing");
+    observe(Step::KeyDown)?;
     drop(input);
-    paint(&mut win, 0x00ba32, 20)?;
-    ensure!(!win.is_key_down(Key::K), "lease left key down");
+    observe(Step::Close)?;
     let (w, h, frame) = Desktop::new(false)?.capture()?;
     let i = 4
         * ((y as usize * (h - 1) as usize / 65535) * w as usize
