@@ -45,3 +45,34 @@ for (const variant of ["renamed method", "changed parameter type"]) {
     }
   });
 }
+
+// Exercise the actual browser runtime with a counted source. Each open grants
+// the first item. Only consuming an item can replenish credit.
+test("a sustained stream replenishes at a quarter without exceeding the reader's window", async () => {
+  const { Connection } = await import("./dist/plexus-rt.js");
+  async function observe(target, count) {
+    let sink, cancelled = false, credit = 1;
+    const grants = [];
+    const transport = {
+      channel: { streamWindow: () => target },
+      open(_method, _params, feed) { sink = feed; return 1; },
+      send(_id, _kind, n) { credit += n; grants.push(n); },
+      cancel() { cancelled = true; },
+    };
+    const iterator = Connection.prototype.stream.call(transport, "service.events", {})[Symbol.asyncIterator]();
+    for (let i = 1; i <= count; i++) {
+      assert.ok(credit > 0 && credit <= target);
+      credit--;
+      sink.item(i, 80);
+      assert.equal((await iterator.next()).value, i);
+    }
+    assert.ok(credit <= target);
+    await iterator.return();
+    assert.ok(cancelled);
+    return grants;
+  }
+  assert.deepEqual(await observe(256, 192), [256]);
+  assert.deepEqual(await observe(256, 193), [256, 192]);
+  assert.deepEqual(await observe(2, 3), [2, 1, 1]);
+  assert.deepEqual(await observe(1, 2), [1, 1]);
+});

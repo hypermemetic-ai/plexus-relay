@@ -165,6 +165,9 @@ export async function openLocal(
     if (writing || !session || abort.signal.aborted) return;
     writing = true;
     try {
+      // Let synchronous calls share the first sealed append. Take the writer
+      // first so only one pump drains this turn, even if an ACK also arrives.
+      if (windowed) await Promise.resolve();
       while (!abort.signal.aborted && flight.length < (windowed ? windowEntries : 1)) {
         const bytes = outgoing.take(session, windowBytes - used, windowed);
         if (!bytes) break;
@@ -181,7 +184,7 @@ export async function openLocal(
 
   const channel: Channel = {
     // Sample the first four items at the reader's pace. For a sustained
-    // stream grant half-window top-ups, scaled to the largest observed item.
+    // stream scale the credit window to the largest observed item.
     streamWindow(method, taken, largest) {
       // PTY output chunks are bounded at the source. Start prefetching as
       // soon as its first screen or replay record has been consumed.

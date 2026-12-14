@@ -315,3 +315,26 @@ test("a replay in the outbox ends the call unknown and a new channel passes its 
     assert.equal((await f.page.evaluate(() => session.echo.say("new channel"))).text, "new channel");
   } finally { db.close(); }
 });
+
+test("a same-turn burst shares one sealed batch and replies retain their callers", {timeout:30000}, async t => {
+  const f = await paired(t);
+  await connect(f.page);
+  const { packets, replies, caller } = await f.page.evaluate(async () => {
+    const {Client} = await import("/pkg/plexus_mls_browser.js");
+    const {caller} = await session.echo.say("warm");
+    const packets = [];
+    const seal = Client.prototype.seal_bytes;
+    Client.prototype.seal_bytes = function (bytes) {
+      if (bytes[4] === 3 || bytes[4] === 7) packets.push(bytes[4]);
+      return seal.call(this, bytes);
+    };
+    try {
+      const replies = await Promise.all(Array.from({length:12}, (_,i) => session.echo.say("burst-" + i)));
+      return {packets, replies, caller};
+    } finally {
+      Client.prototype.seal_bytes = seal;
+    }
+  });
+  assert.deepEqual(replies, Array.from({length:12}, (_,i) => ({text:"burst-" + i, caller})));
+  assert.deepEqual(packets, [7]);
+});
