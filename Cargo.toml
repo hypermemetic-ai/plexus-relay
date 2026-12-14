@@ -1,5 +1,5 @@
 [workspace]
-members = ["local-relay", "client-check"]
+members = ["plexus-desktop", "local-relay", "client-check"]
 resolver = "3"
 
 [package]

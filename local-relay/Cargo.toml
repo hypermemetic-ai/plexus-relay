@@ -29,6 +29,7 @@ ed25519-dalek = "2"
 futures = "0.3"
 getrandom = "0.4"
 hkdf = "0.12"
+plexus-desktop = { path = "../plexus-desktop" }
 plexus-agent-terminal = { path = "../../agent-terminal" }
 plexus-rpc = { path = "../../plexus", features = ["tls"] }
 # The sealed channel (LTRANSPORT-11): the group, its cursor, the queue and the
@@ -45,16 +46,15 @@ rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-hmac = "0.12"
-sha1 = "0.10"
 plexus-relay = { path = ".." }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
 url = "2"
 plexus-transport-webrtc = { path = "../../plexus/webrtc" }
-uuid = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
+hmac = "0.12"
+sha1 = "0.10"
 webrtc = "0.17.4"
 # A software ES256 authenticator for the pairing and join tests.
 p256 = { version = "0.13", features = ["pkcs8", "ecdsa"] }

@@ -1,8 +1,7 @@
-//! One live peer per daemon. Only the authenticated MLS session can signal it.
-//! The node owns provider selection and the grant. Plexus owns the media session.
+#![doc = include_str!("../README.md")]
 mod video;
-use crate::Group;
 use futures::StreamExt;
+use plexus::PeerInterface;
 use plexus::Transport;
 use plexus_transport_webrtc::{
     RTCConfiguration, RTCIceServer, RTCIceTransportPolicy, raw_listener,
@@ -127,9 +126,8 @@ pub mod turn {
         /// Browser-only credentials for a fresh peer. Never export static secrets.
         pub fn issue(&self) -> Result<Routes, TurnError> {
             let ctx = self.context.as_ref().ok_or(TurnError::Denied)?;
-            let grant = ctx.group.desktop.grant.borrow();
-            let writable = crate::device_access::writable(&ctx.group, &ctx.principal)
-                .ok_or(TurnError::Denied)?;
+            let grant = ctx.policy.grant.borrow();
+            let writable = (ctx.writable)().ok_or(TurnError::Denied)?;
             let allowed = || {
                 grant
                     .as_ref()
@@ -139,9 +137,8 @@ pub mod turn {
             if !allowed() {
                 return Err(TurnError::Denied);
             }
-            let (config, rest) =
-                settings(&ctx.group.desktop.socket.with_file_name("desktop-ice.json"))
-                    .map_err(|_| TurnError::Unavailable)?;
+            let (config, rest) = settings(&ctx.policy.socket.with_file_name("desktop-ice.json"))
+                .map_err(|_| TurnError::Unavailable)?;
             if !allowed() {
                 return Err(TurnError::Denied);
             }
@@ -255,9 +252,9 @@ pub mod transfer {
     impl Transfer {
         fn read(&self, kind: &str, take: bool) -> Option<String> {
             let ctx = self.context.as_ref()?;
-            let held = ctx.group.desktop.grant.borrow();
+            let held = ctx.policy.grant.borrow();
             let grant = held.as_ref()?;
-            let writable = crate::device_access::writable(&ctx.group, &ctx.principal)?;
+            let writable = (ctx.writable)()?;
             if (grant.control && !writable)
                 || !grant.permits(&ctx.principal, false)
                 || !matches!(ctx.closed.has_changed(), Ok(false))
@@ -269,7 +266,7 @@ pub mod transfer {
     }
 }
 
-pub(crate) struct Grant {
+struct Grant {
     pub shares: Shares,
     pub principal: String,
     pub control: bool,
@@ -278,10 +275,11 @@ pub(crate) struct Grant {
     pub until: Option<tokio::time::Instant>,
 }
 
-pub(crate) struct Policy {
+#[derive(Clone)]
+pub struct Policy {
     pub(crate) socket: std::path::PathBuf,
     slot: Arc<tokio::sync::Semaphore>,
-    pub grant: watch::Sender<Option<Grant>>,
+    grant: watch::Sender<Option<Grant>>,
 }
 
 impl Default for Policy {
@@ -294,7 +292,122 @@ impl Default for Policy {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum AccessError {
+    UnknownDevice,
+    InvalidMode,
+    WatchOnly,
+}
+
 impl Policy {
+    /// Bind a session to its authenticated identity. Return None when membership
+    /// is lost and Some(false) for a view-only device. Drop the sender on disconnect.
+    pub fn session(
+        &self,
+        principal: String,
+        closed: watch::Receiver<()>,
+        writable: impl Fn() -> Option<bool> + Send + Sync + 'static,
+    ) -> Context {
+        Context {
+            policy: self.clone(),
+            principal,
+            closed,
+            writable: Arc::new(writable),
+        }
+    }
+
+    /// End any live control session on downgrade, or all access on removal.
+    pub fn revoke(&self, principal: &str, control_only: bool) {
+        self.grant.send_if_modified(|current| {
+            if current
+                .as_ref()
+                .is_some_and(|g| g.principal == principal && (!control_only || g.control))
+            {
+                *current = None;
+                return true;
+            }
+            false
+        });
+    }
+
+    /// The owner can hand a single item to an active grantee.
+    pub fn share(
+        &self,
+        principal: &str,
+        kind: String,
+        data: String,
+        permission: impl FnOnce() -> Option<bool>,
+    ) -> Result<(), AccessError> {
+        let held = self.grant.borrow();
+        let grant = held
+            .as_ref()
+            .filter(|g| g.permits(principal, false))
+            .ok_or(AccessError::UnknownDevice)?;
+        if permission().is_none() {
+            return Err(AccessError::UnknownDevice);
+        }
+        if !grant.shares.give(&kind, data) {
+            return Err(AccessError::InvalidMode);
+        }
+        Ok(())
+    }
+
+    /// Local owner operation. Check live membership while holding the grant lock.
+    pub fn access(
+        &self,
+        principal: String,
+        mode: String,
+        permission: impl FnOnce() -> Option<bool>,
+    ) -> Result<String, AccessError> {
+        let grants = &self.grant;
+        let mut result = Err(AccessError::UnknownDevice);
+        grants.send_if_modified(|current| {
+            let Some(can_write) = permission() else {
+                return false;
+            };
+            if matches!(mode.as_str(), "admin" | "control") && !can_write {
+                result = Err(AccessError::WatchOnly);
+                return false;
+            }
+            let mine = current.as_ref().filter(|g| g.permits(&principal, false));
+            match mode.as_str() {
+                "status" => {
+                    result = Ok(match mine {
+                        Some(g) => g.mode(),
+                        None => "off",
+                    }
+                    .into());
+                    false
+                }
+                "off" => {
+                    result = Ok(mode);
+                    if mine.is_none() {
+                        return false;
+                    }
+                    *current = None;
+                    true
+                }
+                "view" | "control" | "admin" => {
+                    *current = Some(Grant {
+                        shares: Default::default(),
+                        principal,
+                        control: mode != "view",
+                        until: (mode != "admin").then(|| {
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(900)
+                        }),
+                    });
+                    result = Ok(mode);
+                    true
+                }
+                _ => {
+                    result = Err(AccessError::InvalidMode);
+                    false
+                }
+            }
+        });
+        result
+    }
+
     pub fn new(dir: &std::path::Path) -> Self {
         Self {
             socket: dir.join("desktop.sock"),
@@ -324,10 +437,23 @@ impl Grant {
 }
 
 #[derive(Clone)]
-pub(crate) struct Context {
-    pub group: Arc<Group>,
-    pub principal: String,
-    pub closed: watch::Receiver<()>,
+pub struct Context {
+    policy: Policy,
+    writable: Arc<dyn Fn() -> Option<bool> + Send + Sync>,
+    principal: String,
+    closed: watch::Receiver<()>,
+}
+
+impl Context {
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+    pub fn closed(&self) -> watch::Receiver<()> {
+        self.closed.clone()
+    }
+    pub fn configuration(&self) -> anyhow::Result<RTCConfiguration> {
+        configuration(&self.policy.socket.with_file_name("desktop-ice.json"))
+    }
 }
 
 #[plexus::activation]
@@ -365,9 +491,8 @@ pub mod desktop {
         /// The node identifies the caller from the sealed channel alone.
         pub fn access(&self) -> Result<PermissionReport, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            let grants = ctx.group.desktop.grant.borrow();
-            let writable = crate::device_access::writable(&ctx.group, &ctx.principal)
-                .ok_or(DesktopError::Denied)?;
+            let grants = ctx.policy.grant.borrow();
+            let writable = (ctx.writable)().ok_or(DesktopError::Denied)?;
             let permission = grants
                 .as_ref()
                 .filter(|g| g.permits(&ctx.principal, false) && (writable || !g.control))
@@ -381,17 +506,7 @@ pub mod desktop {
         /// Surrender only the calling device's own access.
         pub fn revoke(&self) -> Result<(), DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            ctx.group.desktop.grant.send_if_modified(|current| {
-                if current
-                    .as_ref()
-                    .is_some_and(|g| g.principal == ctx.principal)
-                {
-                    *current = None;
-                    true
-                } else {
-                    false
-                }
-            });
+            ctx.policy.revoke(&ctx.principal, false);
             Ok(())
         }
 
@@ -408,12 +523,11 @@ pub mod desktop {
                 "control" => true,
                 _ => return Err(DesktopError::Denied),
             };
-            let writable = crate::device_access::writable(&ctx.group, &ctx.principal)
-                .ok_or(DesktopError::Denied)?;
+            let writable = (ctx.writable)().ok_or(DesktopError::Denied)?;
             if control && !writable {
                 return Err(DesktopError::Denied);
             }
-            let mut grant = ctx.group.desktop.grant.subscribe();
+            let mut grant = ctx.policy.grant.subscribe();
             let until = grant
                 .borrow_and_update()
                 .as_ref()
@@ -424,8 +538,7 @@ pub mod desktop {
                 })
                 .ok_or(DesktopError::Denied)?;
             let slot = ctx
-                .group
-                .desktop
+                .policy
                 .slot
                 .clone()
                 .try_acquire_owned()
@@ -433,7 +546,7 @@ pub mod desktop {
             if request.len() != 36 || uuid::Uuid::parse_str(&request).is_err() {
                 return Err(DesktopError::InvalidOffer);
             }
-            let path = ctx.group.desktop.socket.clone();
+            let path = ctx.policy.socket.clone();
             let source = Source::resolve(&path, std::env::var_os("RELAY_DESKTOP_PROVIDER"))
                 .map_err(|_| DesktopError::Unavailable)?;
             let config = configuration(&path.with_file_name("desktop-ice.json"))
@@ -494,6 +607,84 @@ pub mod desktop {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn replacement_revokes_old_access_and_drops_pending_transfers() {
+        let policy = Policy::default();
+        let (_connected, closed) = watch::channel(());
+        let session = |id: &str| {
+            desktop::Desktop::new(Some(
+                policy.session(id.into(), closed.clone(), || Some(true)),
+            ))
+        };
+        let ada = session("ada");
+        let bea = session("bea");
+        let grant = |id: &str| {
+            policy
+                .access(id.into(), "control".into(), || Some(true))
+                .unwrap()
+        };
+        grant("ada");
+        let mut changes = policy.grant.subscribe();
+        policy
+            .share("ada", "clipboard".into(), "YWJj".into(), || Some(true))
+            .unwrap();
+        assert_eq!(ada.access().unwrap().permission, "control");
+        grant("bea");
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        assert_eq!(ada.access().unwrap().permission, "off");
+        assert!(
+            changes
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .shares
+                .read("clipboard", false)
+                .is_none()
+        );
+        ada.revoke().unwrap();
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(bea.access().unwrap().permission, "control");
+        policy.revoke("bea", true);
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(bea.access().unwrap().permission, "off");
+    }
+
+    #[tokio::test]
+    async fn live_permissions_gate_existing_sessions() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let policy = Policy::default();
+        let (_connected, closed) = watch::channel(());
+        let member = Arc::new(AtomicBool::new(true));
+        let current = member.clone();
+        let session = desktop::Desktop::new(Some(policy.session("a".into(), closed, move || {
+            current.load(Ordering::SeqCst).then_some(false)
+        })));
+        for mode in ["control", "admin"] {
+            assert_eq!(
+                policy.access("a".into(), mode.into(), || Some(false)),
+                Err(AccessError::WatchOnly)
+            );
+        }
+        policy
+            .access("a".into(), "view".into(), || Some(false))
+            .unwrap();
+        assert_eq!(session.access().unwrap().permission, "view");
+        assert!(matches!(
+            session.open(String::new(), "control".into(), String::new()),
+            Err(desktop::DesktopError::Denied)
+        ));
+        member.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            session.access(),
+            Err(desktop::DesktopError::Denied)
+        ));
+        assert!(matches!(
+            session.open(String::new(), "view".into(), String::new()),
+            Err(desktop::DesktopError::Denied)
+        ));
+    }
+
+    #[tokio::test]
     async fn transfer_is_single_use_and_independent() {
         let shares = Shares::default();
         assert!(!shares.give("clipboard", "/w==".into()));
@@ -519,4 +710,25 @@ mod tests {
             assert!(configuration(&path).is_err());
         }
     }
+}
+
+/// Mount desktop signaling, TURN and single-use transfer on a per-device server.
+/// None exposes the same schema to code generation with access denied.
+pub fn mount(server: &mut plexus::Server, context: Option<Context>) {
+    transfer::serve(
+        transfer::Transfer::new(context.clone()),
+        server,
+        transfer::Transfer::NAMESPACE,
+    );
+
+    turn::serve(
+        turn::Turn::new(context.clone()),
+        server,
+        turn::Turn::NAMESPACE,
+    );
+    desktop::serve(
+        desktop::Desktop::new(context),
+        server,
+        desktop::Desktop::NAMESPACE,
+    );
 }

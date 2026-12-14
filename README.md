@@ -13,6 +13,8 @@ browser ↔ relay (sealed messages) ↔ locus (computer)
 
 Install the locus on the computer. The `plexus-locus` package builds `locus` and the compatibility commands `relay` and `local-relay`. They share keys, pairing state and configuration. Build beside the `agent-terminal` checkout (`plexus-agent-terminal`). Existing clients still call its `locus.*` methods.
 
+[plexus-desktop](plexus-desktop/README.md) owns desktop sessions, TURN settings and transfer permissions. The locus supplies the authenticated device and its current access.
+
 Use `Locus::with_service` to register another service locally. The controller checks the paired device at connection time. Each service must enforce its own permissions on each call. Use `Device::can_write()` for the current input permission.
 
 ## The client alone

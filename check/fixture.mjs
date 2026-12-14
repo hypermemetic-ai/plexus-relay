@@ -15,7 +15,7 @@ const run = promisify(execFile);
 const require = createRequire(new URL("../browser/package.json", import.meta.url));
 export const {chromium} = require(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const dist = resolve(import.meta.dirname, "../browser/dist");
-const bin = resolve(import.meta.dirname, "../target/debug");
+const bin = resolve(process.env.RELAY_BUILD_TARGET ?? resolve(import.meta.dirname, "../target"), "debug");
 
 async function key(path) {
   const kp = generateKeyPairSync("ed25519");

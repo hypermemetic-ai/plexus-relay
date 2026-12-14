@@ -2,7 +2,6 @@
 //! paired devices. The sealed channel is plexus-mls's `Machine`: this daemon
 //! attaches it to the relay's door, serves each device session it accepts
 //! as that device's key, and keeps pairing and device policy beside its group.
-mod desktop;
 mod device_access;
 pub use device_access::devices;
 #[cfg(test)]
@@ -88,7 +87,7 @@ pub struct Locus {
 #[derive(Default)]
 pub(crate) struct Group {
     state: Mutex<Option<(Machine, Connection)>>,
-    desktop: desktop::Policy,
+    desktop: plexus_desktop::Policy,
 }
 
 impl Group {
@@ -160,7 +159,7 @@ impl Locus {
             expects: door_interface(user, destination),
             identity: [relay_key, me.principal(), user, destination].map(str::to_owned),
             group: Arc::new(Group {
-                desktop: desktop::Policy::new(dir),
+                desktop: plexus_desktop::Policy::new(dir),
                 ..Default::default()
             }),
             services: Vec::new(),
@@ -385,11 +384,10 @@ pub(crate) fn serve_device(
         principal: principal.clone(),
     };
     let (lifetime, closed) = tokio::sync::watch::channel(());
-    let context = desktop::Context {
-        group: group.clone(),
-        principal: principal.clone(),
-        closed,
-    };
+    let viewer = device.clone();
+    let context = group.desktop.session(principal.clone(), closed, move || {
+        device_access::writable(&viewer.group, &viewer.principal)
+    });
     let writer = device.clone();
     let server = echo_activation::session_server(
         terminal.with_write_access(move || writer.can_write()),

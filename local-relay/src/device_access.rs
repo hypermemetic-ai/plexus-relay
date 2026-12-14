@@ -63,16 +63,7 @@ pub mod devices {
                 return Err(DeviceError::UnknownDevice);
             }
             if enabled {
-                self.group.desktop.grant.send_if_modified(|grant| {
-                    if grant
-                        .as_ref()
-                        .is_some_and(|g| g.principal == principal && g.control)
-                    {
-                        *grant = None;
-                        return true;
-                    }
-                    false
-                });
+                self.group.desktop.revoke(&principal, true);
             }
             Ok(())
         }
@@ -80,71 +71,21 @@ pub mod devices {
         /// Explicitly hand one item to the current desktop grantee.
         pub fn share(&self, device: String, kind: String, data: String) -> Result<(), DeviceError> {
             let principal = self.principal(&device)?;
-            let held = self.group.desktop.grant.borrow();
-            let grant = held
-                .as_ref()
-                .filter(|g| g.permits(&principal, false))
-                .ok_or(DeviceError::UnknownDevice)?;
-            if writable(&self.group, &principal).is_none() {
-                return Err(DeviceError::UnknownDevice);
-            }
-            if !grant.shares.give(&kind, data) {
-                return Err(DeviceError::InvalidMode);
-            }
-            Ok(())
+            self.group
+                .desktop
+                .share(&principal, kind, data, || writable(&self.group, &principal))
+                .map_err(desktop_error)
         }
 
-        /// The host has one shared screen. Granting another key ends the previous grant.
+        /// Granting another key ends the previous desktop grant.
         pub fn desktop(&self, device: String, mode: String) -> Result<String, DeviceError> {
-            use crate::desktop::Grant;
             let principal = self.principal(&device)?;
-            let grants = &self.group.desktop.grant;
-            let mut result = Err(DeviceError::UnknownDevice);
-            grants.send_if_modified(|current| {
-                let Some(can_write) = writable(&self.group, &principal) else {
-                    return false;
-                };
-                if matches!(mode.as_str(), "admin" | "control") && !can_write {
-                    result = Err(DeviceError::WatchOnly);
-                    return false;
-                }
-                let mine = current.as_ref().filter(|g| g.permits(&principal, false));
-                match mode.as_str() {
-                    "status" => {
-                        result = Ok(match mine {
-                            Some(g) => g.mode(),
-                            None => "off",
-                        }
-                        .into());
-                        false
-                    }
-                    "off" => {
-                        result = Ok(mode);
-                        if mine.is_none() {
-                            return false;
-                        }
-                        *current = None;
-                        true
-                    }
-                    "view" | "control" | "admin" => {
-                        *current = Some(Grant {
-                            shares: Default::default(),
-                            principal,
-                            control: mode != "view",
-                            until: (mode != "admin").then(|| {
-                                tokio::time::Instant::now() + std::time::Duration::from_secs(900)
-                            }),
-                        });
-                        result = Ok(mode);
-                        true
-                    }
-                    _ => {
-                        result = Err(DeviceError::InvalidMode);
-                        false
-                    }
-                }
-            });
-            result
+            self.group
+                .desktop
+                .access(principal.clone(), mode, || {
+                    writable(&self.group, &principal)
+                })
+                .map_err(desktop_error)
         }
 
         /// Commit the device's removal from the group and end its sessions.
@@ -195,13 +136,7 @@ pub mod devices {
             });
             match removed {
                 Ok(true) => {
-                    self.group.desktop.grant.send_if_modified(|g| {
-                        if g.as_ref().is_some_and(|v| v.principal == principal) {
-                            *g = None;
-                            return true;
-                        }
-                        false
-                    });
+                    self.group.desktop.revoke(&principal, false);
                     Ok(())
                 }
                 Ok(false) => Err(DeviceError::UnknownDevice),
@@ -406,7 +341,13 @@ mod tests {
         ));
         let queued = pair.seal(&handshake);
         owner.remove(id.clone()).await.unwrap();
-        assert!(group.desktop.grant.borrow().is_none());
+        assert_eq!(
+            group
+                .desktop
+                .access(id.clone(), "status".into(), || Some(true))
+                .unwrap(),
+            "off"
+        );
         assert!(matches!(
             desktop("control"),
             Err(DeviceError::UnknownDevice)
@@ -458,5 +399,15 @@ mod tests {
             .seal(b"after removal")
             .unwrap();
         assert!(pair.device.open(&after).is_err());
+    }
+}
+
+fn desktop_error(error: plexus_desktop::AccessError) -> devices::DeviceError {
+    use devices::DeviceError;
+    use plexus_desktop::AccessError;
+    match error {
+        AccessError::UnknownDevice => DeviceError::UnknownDevice,
+        AccessError::WatchOnly => DeviceError::WatchOnly,
+        AccessError::InvalidMode => DeviceError::InvalidMode,
     }
 }

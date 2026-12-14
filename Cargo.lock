@@ -2436,6 +2436,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "plexus-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "futures",
+ "getrandom 0.4.3",
+ "hmac 0.12.1",
+ "plexus-rpc",
+ "plexus-transport-webrtc",
+ "serde",
+ "serde_json",
+ "sha1 0.10.7",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "plexus-gen"
 version = "0.0.0"
 dependencies = [
@@ -2467,6 +2486,7 @@ dependencies = [
  "p256 0.13.2",
  "plexus-agent-terminal",
  "plexus-credentials",
+ "plexus-desktop",
  "plexus-mls",
  "plexus-mls-endpoint",
  "plexus-relay",
@@ -2484,7 +2504,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
- "uuid",
  "webauthn-rs-core",
  "webrtc",
 ]
