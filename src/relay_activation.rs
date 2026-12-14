@@ -1,5 +1,5 @@
 /// The destinations accepted by each signed-in person and their opaque message logs.
-#[plexus::activation(roles(person = ["accept", "forget", "send", "destinations", "find"]))]
+#[plexus::activation]
 pub mod simple_relay {
     use crate::Backing;
     use crate::outbox::Outbox;
@@ -34,6 +34,7 @@ pub mod simple_relay {
         Storage,
     }
 
+    roles! { groups relay; person = relay; }
     pub struct SimpleRelay {
         store: Backing,
     }
@@ -47,6 +48,7 @@ pub mod simple_relay {
         }
 
         /// Reserve this destination name and its public TLS identity.
+        #[group(relay)]
         pub fn accept(
             &self,
             who: User,
@@ -68,6 +70,7 @@ pub mod simple_relay {
         }
 
         /// Remove this admission and its two logs.
+        #[group(relay)]
         pub fn forget(&self, who: User, name: String) -> Result<(), RelayError> {
             served!(self.store, {
                 Ok(self.store.forget(who.principal(), &name)?)
@@ -75,6 +78,7 @@ pub mod simple_relay {
         }
 
         /// Keep one message for the destination and return its committed inbox offset.
+        #[group(relay)]
         pub async fn send(
             &self,
             who: User,
@@ -104,6 +108,7 @@ pub mod simple_relay {
         }
 
         /// List the caller's destinations in name order.
+        #[group(relay)]
         pub fn destinations(
             &self,
             who: User,
@@ -114,6 +119,7 @@ pub mod simple_relay {
         }
 
         /// Apply each supplied child key before taking the page.
+        #[group(relay)]
         pub fn find(
             &self,
             who: User,

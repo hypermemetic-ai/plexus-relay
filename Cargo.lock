@@ -2047,9 +2047,10 @@ dependencies = [
 
 [[package]]
 name = "plexus-locus"
-version = "0.1.0"
+version = "0.1.1-alpha.14"
 dependencies = [
  "futures",
+ "httparse",
  "libc",
  "plexus-rpc",
  "portable-pty",
@@ -2057,6 +2058,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tungstenite",
  "vt100",
 ]
 
