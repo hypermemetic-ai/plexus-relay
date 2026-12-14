@@ -19,6 +19,7 @@ export interface DeviceState {
   fingerprint?: string;
   /** A joining device reads the outbox after this offset (PASSKEY-4). */
   joinFrom?: string;
+  joinSubmitted?: boolean;
   /** Outbox messages another member sealed, dropped as not the machine's (PASSKEY-6). */
   dropped?: number;
   pendingText?: string;

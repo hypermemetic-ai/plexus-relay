@@ -134,6 +134,7 @@ async fn served_ir_pins_the_surface_and_opaque_byte_types() {
     assert_eq!(
         signatures(&child),
         [
+            json!(["tail", [], "u64", null]),
             json!([
                 "read",
                 [["after", "u64"], ["limit", "u16"]],

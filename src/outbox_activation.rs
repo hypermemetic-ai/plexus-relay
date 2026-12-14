@@ -42,6 +42,16 @@ pub mod outbox {
             Self { store, owner, id }
         }
 
+        /// Start a new browser after the existing log without transferring its contents.
+        pub fn tail(&self, who: User) -> Result<u64, ReadError> {
+            served!(self.store, {
+                if who.principal() != self.owner {
+                    return Err(ReadError::NoSuchDestination);
+                }
+                Ok(self.store.outbox_tail(self.id)?)
+            })
+        }
+
         /// A page strictly after the last offset the caller kept. Start at zero.
         pub fn read(&self, who: User, after: u64, limit: u16) -> Result<EntryPage, ReadError> {
             served!(self.store, {
