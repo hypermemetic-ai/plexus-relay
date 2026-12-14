@@ -9,7 +9,8 @@
   },
   "devDependencies": {
     "playwright-core": "1.62.1",
-    "typescript": "5.9.3"
+    "typescript": "5.9.3",
+    "ws": "^8.23.1"
   },
   "dependencies": {
     "@novnc/novnc": "1.7.0"

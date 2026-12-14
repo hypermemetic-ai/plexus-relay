@@ -293,3 +293,28 @@ On an App2 Linux computer install a private policy at `~/.local/share/menger-app
 The policy is a nonempty JSON array. Each row contains the independently verified authenticator model UUID in `aaguid` and a path in `ca_pem` to its trusted attestation root certificate, relative to the policy file. Maintain these roots and check vendor revocations separately. Restart the host with this policy before issuing codes. Each new browser must approve sharing its authenticator model and pass local user verification. Unlisted, syncable and unattested credentials are refused.
 
 Once required, losing the policy prevents the host from reopening the group. Back up the policy and certificates. Restore them to regain access. The attested credential authorizes enrollment. The browser still stores the separate MLS signing key under its device wrapping keys.
+
+### Group text channel
+
+Use the same host seed that signed the Axon registration. The origin is the
+trusted group policy service. It authenticates users and supplies the group
+ceiling and individual grants. Only use HTTP for loopback testing.
+
+```sh
+locus group --origin "$ORIGIN" --group "$GROUP" --key-file host.key --mode chat
+```
+
+Use mode connect for a computer that may be reached but cannot chat.
+Run under a supervisor for reconnection. Each new connection needs fresh
+openings. Stopping this process immediately withdraws the local grant.
+A policy refresh clears all live sessions on this host. Each expires in five
+minutes. This is independent of personal pairing and exposes no desktop or
+terminal. The inbox is a local text endpoint. Its JSON lines on stdout carry
+id, user and text. Reply on stdin with the same id and a text field (up to
+4096 UTF-8 bytes). Treat those lines as untrusted text. Never pipe them to a
+shell or an agent with ambient permissions.
+
+After building browser/build.sh and the locus binary, run
+`cd browser && LOCUS=../target/debug/locus node --test private.test.mjs`.
+The browser module and the native host must agree on the signed opening
+and on both independently keyed MLS channels.

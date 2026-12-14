@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "plexus-locus"
-version = "0.1.1-alpha.14"
+version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3167,6 +3167,7 @@ dependencies = [
  "plexus-desktop",
  "plexus-mls",
  "plexus-mls-endpoint",
+ "plexus-permissions",
  "plexus-relay",
  "plexus-rpc",
  "plexus-transport-mls",
@@ -3208,11 +3209,13 @@ dependencies = [
  "futures",
  "getrandom 0.3.4",
  "plexus-mls-endpoint",
+ "plexus-permissions",
  "plexus-relay",
  "plexus-rpc",
  "plexus-transport-mls",
  "rusqlite",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "zeroize",
 ]
@@ -3233,6 +3236,20 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "plexus-permissions"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "futures",
+ "hex",
+ "plexus-rpc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
 ]
 
 [[package]]
