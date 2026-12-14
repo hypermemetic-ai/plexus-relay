@@ -2,7 +2,7 @@
 // screen server is a fixture. No public desktop listener or live OS input.
 import assert from "node:assert/strict";
 import { createInterface } from "node:readline";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { entries } from "./evidence.mjs";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -16,7 +16,7 @@ const relay = resolve(process.env.RELAY_BUILD_TARGET ?? resolve(import.meta.dirn
 
 for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + route, {timeout:45000}, async t => {
   const f = await fixture(t);
-  const token = await f.local("laptop");
+  const token = await f.local("laptop", true, "live");
   const dir = f.localDir("laptop");
   let rtc = {};
   if (route === "relay") {
@@ -44,6 +44,42 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
     };
   }, rtc);
   const id = (await owner("devices")).stdout.trim();
+  async function verifyRoute() {
+    const types = await page.evaluate(async () => {
+      const stats = await pc.getStats();
+      const transport = [...stats.values()].find(row => row.type === "transport");
+      const pair = stats.get(transport.selectedCandidatePairId);
+      return [pair.localCandidateId, pair.remoteCandidateId].map(id => stats.get(id).candidateType);
+    });
+    if (route === "relay") assert.deepEqual(types, ["relay","relay"]);
+    else assert.ok(types.every(type => type !== "relay"));
+  }
+  await t.test("live Echo preserves the MLS caller and cancels a stream", async () => {
+    const result = await page.evaluate(async rtc => {
+      const { openPlexusChannel } = await import("/webrtc.js");
+      const { Connection, Codec } = await import("/plexus-rt.js");
+      const { EchoClient } = await import("/echo.plexus.js");
+      const codec = await Codec.load();
+      window.rpc = await openPlexusChannel(session.signaling, {signal:session.signal, rtc});
+      const conn = new Connection(rpc, codec, EchoClient.interface);
+      await conn.ready;
+      const echo = new EchoClient(conn);
+      const text = "live frame ".repeat(12000);
+      const reply = await echo.say(text);
+      const stream = echo.count(100000, "stream")[Symbol.asyncIterator]();
+      const first = await stream.next();
+      await stream.return();
+      const next = await echo.say("after cancel");
+      return [reply.caller, reply.text === text, first.value.index, next.text];
+    }, rtc);
+    assert.deepEqual(result, [id, true, 1, "after cancel"]);
+    await verifyRoute();
+    const events = (await readFile(f.echoEvents("laptop"), "utf8")).trim().split("\n");
+    const count = events.indexOf("count");
+    assert.ok(count >= 0);
+    const drop = events.indexOf("drop", count);
+    assert.ok(drop > count && drop - count < 100000);
+  });
   const set = mode => owner("desktop", id, "--mode", mode);
   const access = () => page.evaluate(async () => (await session.desktop()).access());
   assert.deepEqual(await access(), {device:id,permission:"off"});
@@ -119,18 +155,11 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
     assert.equal(sockets.length, 0);
   }
   await open("control");
-  const types = await page.evaluate(async () => {
-    const stats = await pc.getStats();
-    const transport = [...stats.values()].find(row => row.type === "transport");
-    const pair = stats.get(transport.selectedCandidatePairId);
-    return [pair.localCandidateId, pair.remoteCandidateId].map(id => stats.get(id).candidateType);
-  });
-  if (route === "relay") assert.deepEqual(types, ["relay","relay"]);
-  else assert.ok(types.every(type => type !== "relay"));
+  await verifyRoute();
   const rows = entries(f.dir, "laptop");
   assert.equal(new Set(rows.map(row => row.direction)).size, 2);
   for (const {sealed} of rows) {
-    for (const text of ["a=fingerprint:", "a=ice-pwd:", "desktop.open", "desktop.access", "desktop.revoke", "RFB 003.008"]) {
+    for (const text of ["a=fingerprint:", "a=ice-pwd:", "rtc.open", "live frame ", "desktop.open", "desktop.access", "desktop.revoke", "RFB 003.008"]) {
       assert.equal(sealed.includes(text), false);
     }
   }
@@ -155,5 +184,6 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
   const closed = once(sockets.at(-1), "close");
   await page.evaluate(() => session.close());
   await closed;
+  assert.ok(await page.evaluate(() => rpc.ended.aborted));
   assert.ok(await page.evaluate(() => live.ended.aborted));
 });

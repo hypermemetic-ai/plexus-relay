@@ -45,10 +45,11 @@ plexus-relay = { path = ".." }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
 url = "2"
-webrtc = "0.17.4"
+plexus-transport-webrtc = { path = "../../plexus/webrtc" }
 uuid = { version = "1", features = ["serde"] }
 
 [dev-dependencies]
+webrtc = "0.17.4"
 # A software ES256 authenticator for the pairing and join tests.
 p256 = { version = "0.13", features = ["pkcs8", "ecdsa"] }
 webauthn-rs-core = "=0.5.4"

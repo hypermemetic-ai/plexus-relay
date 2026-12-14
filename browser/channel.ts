@@ -267,6 +267,7 @@ export async function openLocal(
     monitor = setTimeout(checkConnection, 2000);
     return {
       echo: new EchoClient(connection),
+      signaling: connection,
       signal: abort.signal,
       async desktop() {
         const { DesktopClient } = await import("./desktop.plexus.ts");

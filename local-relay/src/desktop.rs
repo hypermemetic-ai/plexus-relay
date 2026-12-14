@@ -1,24 +1,18 @@
 //! One live peer per daemon. Only the authenticated MLS session can signal it.
 //! The owner supplies a private, clipboard-disabled RFB 3.8 server on desktop.sock.
 use crate::Group;
+use futures::{SinkExt, StreamExt};
 use plexus::bytes::Bytes;
+use plexus::{Channel, Transport};
+use plexus_transport_webrtc::{
+    RTCConfiguration, RTCIceServer, RTCIceTransportPolicy, raw_listener,
+};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
     sync::{mpsc, watch},
     time::{sleep_until, timeout},
-};
-use webrtc::{
-    api::{APIBuilder, setting_engine::SettingEngine},
-    data::data_channel::DataChannel,
-    ice_transport::ice_server::RTCIceServer,
-    peer_connection::{
-        RTCPeerConnection, configuration::RTCConfiguration,
-        peer_connection_state::RTCPeerConnectionState as State,
-        policy::ice_transport_policy::RTCIceTransportPolicy,
-        sdp::session_description::RTCSessionDescription,
-    },
 };
 
 // Only the local operator chooses the host's ICE servers. Read at connection
@@ -30,7 +24,7 @@ struct Ice {
     ice_transport_policy: RTCIceTransportPolicy,
 }
 
-fn configuration(path: &std::path::Path) -> anyhow::Result<RTCConfiguration> {
+pub(crate) fn configuration(path: &std::path::Path) -> anyhow::Result<RTCConfiguration> {
     let raw = match std::fs::read(path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
@@ -65,7 +59,7 @@ pub(crate) struct Grant {
 }
 
 pub(crate) struct Policy {
-    socket: std::path::PathBuf,
+    pub(crate) socket: std::path::PathBuf,
     slot: Arc<tokio::sync::Semaphore>,
     pub grant: watch::Sender<Option<Grant>>,
 }
@@ -215,61 +209,51 @@ pub mod desktop {
                 .clone()
                 .try_acquire_owned()
                 .map_err(|_| DesktopError::Busy)?;
-            if request.len() != 36
-                || uuid::Uuid::parse_str(&request).is_err()
-                || sdp.len() > 64 * 1024
-                || !data_offer(&sdp)
-            {
+            if request.len() != 36 || uuid::Uuid::parse_str(&request).is_err() {
                 return Err(DesktopError::InvalidOffer);
             }
-            let offer =
-                RTCSessionDescription::offer(sdp).map_err(|_| DesktopError::InvalidOffer)?;
             let path = ctx.group.desktop.socket.clone();
             let source = Source::resolve(&path, std::env::var_os("RELAY_DESKTOP_PROVIDER"))
                 .map_err(|_| DesktopError::Unavailable)?;
             let config = configuration(&path.with_file_name("desktop-ice.json"))
                 .map_err(|_| DesktopError::Unavailable)?;
+            let (listener, offers) =
+                raw_listener(&ctx.principal, config, "rfb").map_err(|_| DesktopError::Denied)?;
+            let answers = offers
+                .submit(&ctx.principal, sdp)
+                .map_err(|_| DesktopError::InvalidOffer)?;
             let mut closed = ctx.closed.clone();
             let (tx, rx) = mpsc::channel(1);
             tokio::spawn(async move {
                 let _slot = slot;
-                let mut settings = SettingEngine::default();
-                settings.detach_data_channels();
-                settings.set_sctp_max_message_size_can_receive(65536);
-                let api = APIBuilder::new().with_setting_engine(settings).build();
-                let Ok(peer) = api.new_peer_connection(config).await else {
-                    return;
+                let signal = async {
+                    futures::pin_mut!(answers);
+                    if let Some(sdp) = answers.next().await
+                        && tx.send(Answer { request, mode, sdp }).await.is_ok()
+                    {
+                        let _ = answers.next().await;
+                    }
                 };
-                // Cancellation drops the Unix socket before awaiting peer cleanup.
+                let service = async {
+                    if let Ok(link) = listener.link().await {
+                        let _ = source.serve(link.channel, control).await;
+                    }
+                };
                 tokio::select! {
                     biased;
                     _ = closed.changed() => {},
                     _ = grant.changed() => {},
                     _ = sleep_until(until) => {},
                     _ = tx.closed() => {},
-                    _ = run(&peer, offer, request, mode, &tx, source, control) => {},
+                    _ = signal => {},
+                    _ = service => {},
                 }
-                drop(tx);
-                let _ = timeout(Duration::from_secs(5), peer.close()).await;
             });
             Ok(stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|answer| (answer, rx))
             }))
         }
     }
-}
-
-fn data_offer(sdp: &str) -> bool {
-    let mut media = sdp.lines().filter(|l| l.starts_with("m="));
-    media.next().is_some_and(|m| {
-        m.starts_with("m=application ") && m.ends_with(" UDP/DTLS/SCTP webrtc-datachannel")
-    }) && media.next().is_none()
-        && sdp
-            .lines()
-            .filter(|l| l.starts_with("a=fingerprint:"))
-            .count()
-            == 1
-        && sdp.lines().any(|l| l.starts_with("a=fingerprint:sha-256 "))
 }
 
 // A provider command is configured by the local node service only. No MLS
@@ -301,7 +285,7 @@ impl Source {
         }
     }
 
-    async fn serve(self, dc: &DataChannel, control: bool) -> anyhow::Result<()> {
+    async fn serve(self, dc: Channel, control: bool) -> anyhow::Result<()> {
         let provider = match self {
             Self::Socket(path) => {
                 return bridge(dc, UnixStream::connect(path).await?, control).await;
@@ -347,78 +331,12 @@ impl Source {
     }
 }
 
-async fn run(
-    peer: &RTCPeerConnection,
-    offer: RTCSessionDescription,
-    request: String,
-    mode: String,
-    tx: &mpsc::Sender<desktop::Answer>,
-    source: Source,
-    control: bool,
-) -> anyhow::Result<()> {
-    let (opened, mut incoming) = mpsc::channel(1);
-    let (lost, mut stopped) = mpsc::channel(1);
-    peer.on_peer_connection_state_change(Box::new(move |state| {
-        if matches!(state, State::Disconnected | State::Failed | State::Closed) {
-            let _ = lost.try_send(());
-        }
-        Box::pin(async {})
-    }));
-    peer.on_data_channel(Box::new(move |dc| {
-        let opened = opened.clone();
-        Box::pin(async move {
-            if dc.label() != "rfb"
-                || !dc.ordered()
-                || dc.max_packet_lifetime().is_some()
-                || dc.max_retransmits().is_some()
-            {
-                let _ = dc.close().await;
-                return;
-            }
-            let weak = Arc::downgrade(&dc);
-            dc.on_open(Box::new(move || {
-                Box::pin(async move {
-                    if let Some(dc) = weak.upgrade()
-                        && let Ok(data) = dc.detach().await
-                        && opened.try_send(data).is_err()
-                    {
-                        let _ = dc.close().await;
-                    }
-                })
-            }));
-        })
-    }));
-    let connect = async {
-        peer.set_remote_description(offer).await?;
-        let answer = peer.create_answer(None).await?;
-        let mut gathered = peer.gathering_complete_promise().await;
-        peer.set_local_description(answer).await?;
-        gathered.recv().await;
-        let sdp = peer
-            .local_description()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("no answer"))?
-            .sdp;
-        tx.send(desktop::Answer { request, mode, sdp })
-            .await
-            .map_err(|_| anyhow::anyhow!("cancelled"))?;
-        let dc = incoming
-            .recv()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("no channel"))?;
-        incoming.close();
-        Ok::<_, anyhow::Error>(dc)
-    };
-    tokio::select! {
-        _ = stopped.recv() => Ok(()),
-        result = async {
-            let dc = timeout(Duration::from_secs(15), connect).await??;
-            source.serve(&dc, control).await
-        } => result,
-    }
-}
-
-async fn bridge(dc: &DataChannel, socket: UnixStream, control: bool) -> anyhow::Result<()> {
+async fn bridge(dc: Channel, socket: UnixStream, control: bool) -> anyhow::Result<()> {
+    let Channel {
+        mut send,
+        mut receive,
+        ..
+    } = dc;
     let (mut screen, mut input) = socket.into_split();
     let display = async {
         let mut buf = [0; 16384];
@@ -427,21 +345,17 @@ async fn bridge(dc: &DataChannel, socket: UnixStream, control: bool) -> anyhow::
             if n == 0 {
                 return Ok(());
             }
-            timeout(Duration::from_secs(5), async {
-                while dc.buffered_amount() > 512 * 1024 {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                dc.write(&Bytes::copy_from_slice(&buf[..n])).await
-            })
+            timeout(
+                Duration::from_secs(5),
+                send.send(Bytes::copy_from_slice(&buf[..n])),
+            )
             .await??;
         }
     };
     let keyboard = async {
-        let mut buf = vec![0; 65536];
         let mut filter = Input::default();
-        while let Some((n, text)) = dc.read_message(&mut buf).await? {
-            anyhow::ensure!(!text && n > 0);
-            let data = filter.accept(&buf[..n], control)?;
+        while let Some(frame) = receive.next().await {
+            let data = filter.accept(&frame?, control)?;
             timeout(Duration::from_secs(5), input.write_all(data)).await??;
         }
         Ok(())

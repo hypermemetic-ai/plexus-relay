@@ -2555,6 +2555,7 @@ dependencies = [
  "plexus-relay",
  "plexus-rpc",
  "plexus-transport-mls",
+ "plexus-transport-webrtc",
  "portable-pty",
  "rusqlite",
  "rustix",
@@ -2598,6 +2599,19 @@ name = "plexus-transport-mls"
 version = "0.1.0"
 dependencies = [
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "plexus-transport-webrtc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "plexus-rpc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "webrtc",
 ]
 
 [[package]]

@@ -22,6 +22,34 @@ pub(crate) fn with_desktop(
 ) -> Arc<plexus::Server> {
     use crate::desktop::desktop;
     let mut server = with_echo();
+    // Exercise an independent service over the actual paired MLS connection.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("RELAY_CHECK_LIVE_ECHO").is_some()
+        && let Some(ctx) = context.as_ref()
+    {
+        use plexus::Transport;
+        use plexus_transport_webrtc::{listen, rtc};
+        let config = crate::desktop::configuration(
+            &ctx.group.desktop.socket.with_file_name("desktop-ice.json"),
+        )
+        .unwrap();
+        let (listener, activation) = listen(&ctx.principal, config).unwrap();
+        rtc::serve(activation, &mut server, "rtc");
+        let mut closed = ctx.closed.clone();
+        tokio::spawn(async move {
+            let mut live = with_echo();
+            live.hello(echo::Echo::HASH);
+            let live = Arc::new(live);
+            tokio::select! {
+                _=closed.changed()=>{},
+                _=async {
+                    while let Ok(link)=listener.link().await {
+                        let _ = live.serve_as(link.channel,plexus::Caller::new(link.principal)).await;
+                    }
+                }=>{}
+            }
+        });
+    }
     desktop::serve(
         desktop::Desktop::new(context),
         &mut server,
