@@ -137,10 +137,55 @@ fn frame_clock_absorbs_jitter_and_resets_after_a_pause() {
     assert_eq!(frame_time(next, resume), (resume, false));
 }
 
+// Larger screens have more pixels to convert and compress. Give them
+// more workers and a later send deadline within the same frame period.
+struct Encoding {
+    rate: &'static str,
+    filters: &'static str,
+    threads: &'static str,
+    speed: &'static str,
+    key_interval: &'static str,
+    idle: Duration,
+    send_after: Duration,
+}
+
+impl Encoding {
+    fn for_screen(width: u16, height: u16) -> Self {
+        // Both profiles refresh an idle screen with a keyframe every 15s.
+        if u32::from(width) * u32::from(height) > 1_000_000 {
+            Self {
+                rate: "6M",
+                filters: "4",
+                threads: "8",
+                speed: "-9",
+                key_interval: "120",
+                idle: Duration::from_millis(125),
+                send_after: Duration::from_millis(21),
+            }
+        } else {
+            Self {
+                rate: "4M",
+                filters: "2",
+                threads: "4",
+                speed: "12",
+                key_interval: "30",
+                idle: Duration::from_millis(500),
+                send_after: Duration::from_millis(9),
+            }
+        }
+    }
+}
+
 // A latest-image buffer coalesces updates while a frame is being encoded.
 // Never accumulate a queue of old screen contents behind a slow link.
 async fn encode(screen: &Screen, mut track: Video, measure: bool) -> anyhow::Result<()> {
     use std::process::Stdio;
+    let profile = Encoding::for_screen(screen.width, screen.height);
+    // A socket pair lets the async writer feed full-size desktop frames in
+    // larger chunks while FFmpeg reads its blocking stdin.
+    let (input, output) = std::os::unix::net::UnixStream::pair()?;
+    input.set_nonblocking(true)?;
+    let mut raw = UnixStream::from_std(input)?;
     let mut encoder = tokio::process::Command::new("/usr/bin/ffmpeg")
         .args([
             "-nostdin",
@@ -158,23 +203,29 @@ async fn encode(screen: &Screen, mut track: Video, measure: bool) -> anyhow::Res
             "pipe:0",
             "-an",
             "-filter_threads",
-            "2",
+            profile.filters,
             "-c:v",
             "libvpx",
             "-deadline",
             "realtime",
             "-cpu-used",
-            "12",
+            profile.speed,
             "-threads",
-            "4",
+            profile.threads,
             "-lag-in-frames",
             "0",
             "-auto-alt-ref",
             "0",
             "-g",
-            "30",
+            profile.key_interval,
             "-b:v",
-            "4M",
+            profile.rate,
+            "-minrate",
+            profile.rate,
+            "-maxrate",
+            profile.rate,
+            "-bufsize",
+            "2M",
             "-pix_fmt",
             "yuv420p",
             "-flush_packets",
@@ -183,55 +234,67 @@ async fn encode(screen: &Screen, mut track: Video, measure: bool) -> anyhow::Res
             "ivf",
             "pipe:1",
         ])
-        .stdin(Stdio::piped())
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(output)))
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    let mut raw = encoder.stdin.take().unwrap();
     let mut compressed = encoder.stdout.take().unwrap();
     let mut first = true;
     let mut meter = measure.then(|| Meter::new("vp8_encode"));
     let mut transmit = measure.then(|| Meter::new("video_send"));
-    let mut next = tokio::time::Instant::now();
-    let mut frame = Vec::new();
-    loop {
-        sleep_until(next).await;
-        if first {
-            screen.changed.notified().await;
-        } else {
-            // Refresh a static image so packet loss cannot freeze it indefinitely.
-            let _ = timeout(Duration::from_millis(500), screen.changed.notified()).await;
+    // A keyframe can take longer than one refresh. Pace the previous frame
+    // while encoding the next one. Reserve capacity before taking a snapshot
+    // so a busy network never creates an unbounded backlog of stale frames.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let compress = async {
+        let mut next = tokio::time::Instant::now();
+        let mut frame = Vec::new();
+        loop {
+            sleep_until(next).await;
+            if first {
+                screen.changed.notified().await;
+            } else {
+                // Refresh a static image so packet loss cannot freeze it indefinitely.
+                let _ = timeout(profile.idle, screen.changed.notified()).await;
+            }
+            let slot = tx.reserve().await?;
+            let start = Instant::now();
+            let (timestamp, moving) = frame_time(next.into_std(), start);
+            next = (timestamp + FRAME_PERIOD).into();
+            frame.clone_from(&*screen.pixels.lock().await);
+            raw.write_all(&frame).await?;
+            if first {
+                let mut header = [0; 32];
+                compressed.read_exact(&mut header).await?;
+                ensure!(&header[..4] == b"DKIF" && &header[8..12] == b"VP80");
+                first = false;
+            }
+            let len = compressed.read_u32_le().await? as usize;
+            ensure!(len > 0 && len <= 16 * 1024 * 1024);
+            compressed.read_u64_le().await?;
+            let mut data = vec![0; len];
+            compressed.read_exact(&mut data).await?;
+            if let Some(m) = &mut meter {
+                m.record(len, start.elapsed());
+            }
+            slot.send((timestamp, moving, data));
         }
-        let start = Instant::now();
-        let (timestamp, moving) = frame_time(next.into_std(), start);
-        next = (timestamp + FRAME_PERIOD).into();
-        frame.clone_from(&*screen.pixels.lock().await);
-        raw.write_all(&frame).await?;
-        if first {
-            let mut header = [0; 32];
-            compressed.read_exact(&mut header).await?;
-            ensure!(&header[..4] == b"DKIF" && &header[8..12] == b"VP80");
-            first = false;
+    };
+    let transmit_frames = async {
+        while let Some((timestamp, moving, data)) = rx.recv().await {
+            if moving {
+                sleep_until((timestamp + profile.send_after).into()).await;
+            }
+            let len = data.len();
+            let send = Instant::now();
+            track.write(data.into(), timestamp).await?;
+            if let Some(m) = &mut transmit {
+                m.record(len, send.elapsed());
+            }
         }
-        let len = compressed.read_u32_le().await? as usize;
-        ensure!(len > 0 && len <= 16 * 1024 * 1024);
-        compressed.read_u64_le().await?;
-        let mut data = vec![0; len];
-        compressed.read_exact(&mut data).await?;
-        if let Some(m) = &mut meter {
-            m.record(len, start.elapsed());
-        }
-        // Pace motion packets independently of how compressible a frame is.
-        // A solitary input update should go out immediately.
-        if moving {
-            sleep_until((timestamp + Duration::from_millis(9)).into()).await;
-        }
-        let send = Instant::now();
-        track.write(data.into(), timestamp).await?;
-        if let Some(m) = &mut transmit {
-            m.record(len, send.elapsed());
-        }
-    }
+        Ok(())
+    };
+    tokio::select! { r=compress=>r, r=transmit_frames=>r }
 }
 
 fn valid_input(data: &[u8], control: bool) -> bool {
