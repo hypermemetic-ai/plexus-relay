@@ -52,12 +52,28 @@ pub struct Paired {
 
 impl Paired {
     pub fn new(dir: &Path, name: &str, key: &str, admission: u64) -> Self {
+        Self::with_device(
+            dir,
+            name,
+            key,
+            admission,
+            Endpoint::new(b"test device").unwrap(),
+        )
+    }
+
+    pub fn with_device(
+        dir: &Path,
+        name: &str,
+        key: &str,
+        admission: u64,
+        mut device: Endpoint,
+    ) -> Self {
         std::fs::create_dir_all(dir).unwrap();
         let db = Connection::open(dir.join("local.db")).unwrap();
         db.execute_batch(LEGACY_SCHEMA).unwrap();
         let group = b"a group an earlier build paired".to_vec();
         let mut host = Endpoint::new(b"relay").unwrap();
-        let mut device = Endpoint::new(b"test device").unwrap();
+
         let welcome = host
             .invite_destination(
                 &group,

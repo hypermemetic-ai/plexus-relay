@@ -53,6 +53,12 @@ export async function fixture(t) {
   async function start(program, args, log, options = {}) {
     const stream = createWriteStream(log, {mode:0o600});
     await once(stream, "open");
+    const profile = process.env.RELAY_CHECK_SYNC_DIR;
+    if (profile) {
+      const role = program.endsWith("check-service") ? "service" : "local";
+      options.env = {...(options.env ?? process.env), LD_PRELOAD:join(profile, "sync.so"),
+        SYNC_TRACE_FILE:join(profile, role)};
+    }
     const child = spawn(program, args, {...options, stdio:[options.stdin ?? "ignore","pipe",stream]});
     const exited = once(child, "exit");
     await once(child, "spawn");

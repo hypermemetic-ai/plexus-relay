@@ -224,6 +224,22 @@ impl RelayStore {
         Ok(())
     }
 
+    /// Only the named owner's current admission may request an invitation.
+    /// Never return a token if the peer was replaced while it was issuing one.
+    pub async fn first_device(&self, owner: &str, name: &str, pin: &str) -> Option<String> {
+        let id = self.resolve(owner, name).ok()?;
+        let peer = self.sessions.lock().ok()?.get(pin)?.peer.clone();
+        if peer.admission != id {
+            return None;
+        }
+        let invitation = tokio::time::timeout(crate::door::RPC_TIMEOUT, peer.client.invitation())
+            .await
+            .ok()?
+            .ok()?;
+        let sessions = self.sessions.lock().ok()?;
+        Arc::ptr_eq(&sessions.get(pin)?.peer, &peer).then_some(invitation)
+    }
+
     /// Pins for the listener's next TLS handshake.
     pub fn accepted_keys(&self) -> Result<Vec<String>> {
         Ok(self

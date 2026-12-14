@@ -2,6 +2,10 @@ pub use simple_inbox::*;
 
 /// The local program owns its receive position and the state it advances with it.
 pub trait LocalInbox: Send + 'static {
+    fn invitation(&self) -> Result<String, InboxError> {
+        Err(InboxError::Forbidden)
+    }
+
     /// Last offset durably kept, or zero for an empty inbox.
     fn position(&self, admission: u64) -> Result<u64, InboxError>;
 
@@ -53,6 +57,11 @@ mod simple_inbox {
             } else {
                 Err(InboxError::Forbidden)
             }
+        }
+
+        /// Only the pinned service can ask, and only an opted-in host issues.
+        pub fn invitation(&self) -> Result<String, InboxError> {
+            self.local.invitation()
         }
 
         pub fn position(&self, admission: u64) -> Result<u64, InboxError> {
@@ -126,6 +135,15 @@ mod tests {
         );
         assert_eq!(
             other.deliver(1, vec![42]).await.unwrap_err().code(),
+            Some("forbidden")
+        );
+        assert_eq!(
+            other.invitation().await.unwrap_err().code(),
+            Some("forbidden")
+        );
+        // A receiver which did not opt in refuses even the pinned relay.
+        assert_eq!(
+            relay.invitation().await.unwrap_err().code(),
             Some("forbidden")
         );
         assert_eq!(relay.position(1).await.unwrap(), 0);

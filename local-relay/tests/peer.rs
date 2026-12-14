@@ -433,7 +433,7 @@ async fn silent_session_expires_and_the_same_key_replaces_it() {
     let alice = person(&url, ALICE).await;
     accept(&alice, NAME, LAPTOP).await;
     let mut group = f.paired(LAPTOP);
-    let local = f.local_process();
+    let mut local = f.local_process();
     connected(&alice, true).await;
     let eight = group.seal(&[8]);
     assert_eq!(send(&alice, &eight).await, 1);
@@ -465,6 +465,14 @@ async fn silent_session_expires_and_the_same_key_replaces_it() {
     .expect("silent open socket must expire within the probe interval and timeout");
     stop.send(()).unwrap();
     assert!(sending.await.unwrap() > 1);
+    // Expiring a silent network session does not evict a local writer.
+    // The stopped child still owns its data directory until it is reaped.
+    let lock = std::fs::File::open(f.local_dir(LAPTOP).join("lock")).unwrap();
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    local.kill().await.unwrap();
     let _replacement = f.local_process();
     connected(&alice, true).await;
     assert_eq!(send(&alice, &group.seal(&[9])).await, 2);
@@ -837,4 +845,62 @@ async fn a_device_paired_before_connects_as_its_key_and_keeps_its_permission() {
         .await
         .unwrap();
     assert!(started.is_ok(), "{started:?}");
+}
+
+/// Exercise all three binaries with an already enrolled Axon signing key.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires AXON_BIN built with --features mls"]
+async fn axon_reaches_the_daemon_after_a_legacy_import() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let file = f.dir.path().join("alice.key");
+    std::fs::write(&file, [ALICE; 32]).unwrap();
+    let member = plexus_mls::endpoint_from_key_file(b"test device", &file).unwrap();
+    let id = Sql::open(f.dir.path().join("relay/relay.db"))
+        .unwrap()
+        .query_row(
+            "SELECT id FROM admissions WHERE public_key=?1",
+            [key(LAPTOP).principal()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let group = Paired::with_device(
+        &f.local_dir(LAPTOP),
+        NAME,
+        key(LAPTOP).principal(),
+        id,
+        member,
+    );
+    let owner = key(ALICE);
+    let hex = owner.principal().strip_prefix("key:").unwrap();
+    let state = f.dir.path().join("data/axon/mls").join(hex).join(NAME);
+    drop(plexus_mls::State::create(&state, &group.device).unwrap());
+    let _local = f.local_process();
+    connected(&alice, true).await;
+    let port = url.trim_end_matches('/').rsplit(':').next().unwrap();
+    let out = timeout(
+        WAIT,
+        Command::new(std::env::var_os("AXON_BIN").unwrap())
+            .env("XDG_DATA_HOME", f.dir.path().join("data"))
+            .env("XDG_CACHE_HOME", f.dir.path().join("cache"))
+            .args(["-j", "--key-file"])
+            .arg(file)
+            .args(["--server-key", key(RELAY).principal()])
+            .arg(format!("mls://127.0.0.1:{port}/{NAME}"))
+            .args(["echo", "say", "--text", "hello"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply, json!({"text":"hello", "caller":owner.principal()}));
 }
