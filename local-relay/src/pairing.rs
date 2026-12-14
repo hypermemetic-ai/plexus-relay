@@ -587,12 +587,17 @@ mod tests {
         for bad in [
             "http://localhost:9@other.test",
             "http://localhost:9/path",
-            "https://app2.menger.sh.example",
-            "https://other.test",
+            "https://name@other.test",
+            "http://other.test",
+            "https://other.test/path",
         ] {
             assert!(open().with_first_device(bad).is_err());
         }
-        assert!(open().with_first_device("https://app2.menger.sh").is_ok());
+        assert!(
+            open()
+                .with_first_device("https://desktop.example.org")
+                .is_ok()
+        );
         let host = open().with_first_device("http://localhost:43117").unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("wss://{}/", tcp.local_addr().unwrap());

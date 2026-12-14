@@ -21,7 +21,7 @@ export async function openDesktop(target, { mode, exchange, signal, rtc = {} }) 
   const peer = new RTCPeerConnection(rtc);
   const lifetime = new AbortController();
   const ended = lifetime.signal;
-  const timer = setTimeout(() => close(Error("Desktop connection timed out")), 20000);
+  const timer = setTimeout(() => close(Error("Desktop connection timed out")), 80000);
   let display;
   function close(reason) {
     if (ended.aborted) return;

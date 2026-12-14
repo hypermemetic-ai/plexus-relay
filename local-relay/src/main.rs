@@ -20,7 +20,7 @@ relay run PROGRAM [--cwd DIR] [--destination NAME]
 relay join SESSION [--after OFFSET] [--destination NAME]
 relay devices [--destination NAME]
 relay watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
-relay desktop DEVICE [--mode off|view|control] [--destination NAME]
+relay desktop [DEVICE] [--mode off|view|control|admin] [--destination NAME]
 All commands accept --data DIR and --key-file FILE.";
 
 fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {
@@ -60,6 +60,13 @@ async fn main() -> io::Result<()> {
         .unwrap_or_default();
     let command = command.to_str().ok_or_else(usage)?;
     let subject = match command {
+        "desktop"
+            if args
+                .peek()
+                .is_none_or(|s| s.to_string_lossy().starts_with('-')) =>
+        {
+            String::new()
+        }
         "run" | "join" | "watch-only" | "allow-input" | "remove" | "desktop" => {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
@@ -156,6 +163,12 @@ async fn main() -> io::Result<()> {
                     println!("{device}");
                 }
             }
+            "desktop" if subject.is_empty() => {
+                if get("--mode").is_some() {
+                    return Err(usage());
+                }
+                return setup_desktop(conn).await;
+            }
             "desktop" => {
                 let mode = if get("--mode").is_some() {
                     text("--mode")?
@@ -195,7 +208,7 @@ async fn main() -> io::Result<()> {
         return Err(usage());
     }
     let mut local = LocalRelay::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
-    if let Some(origin) = std::env::var_os("MENGER_FIRST_DEVICE") {
+    if let Some(origin) = std::env::var_os("RELAY_FIRST_DEVICE_ORIGIN") {
         local = local.with_first_device(origin.to_str().ok_or_else(usage)?)?;
     }
     if confirm {
@@ -223,5 +236,71 @@ async fn main() -> io::Result<()> {
         futures::future::pending::<()>().await
     };
     tokio::join!(local.run(url), confirming);
+    Ok(())
+}
+
+fn prompt(label: &str) -> io::Result<String> {
+    print!("{label} ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_owned())
+}
+
+async fn setup_desktop(conn: plexus::Connection) -> io::Result<()> {
+    let owner = Devices::client(conn);
+    let devices = owner.list().await.map_err(io::Error::other)?;
+    if devices.is_empty() {
+        return Err(io::Error::other("Pair a device first."));
+    }
+    println!("Match the browser code before granting access.");
+    for (i, device) in devices.iter().enumerate() {
+        let key = device
+            .strip_prefix("key:")
+            .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| io::Error::other("Invalid device key"))?;
+        println!("{}  {}-{}", i + 1, &key[..8], &key[56..]);
+    }
+    let device = if devices.len() == 1 {
+        &devices[0]
+    } else {
+        let choice = prompt("Choose the matching device number")?;
+        choice
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| devices.get(i))
+            .ok_or_else(|| io::Error::other("No device selected"))?
+    };
+    let current = owner
+        .desktop(device.clone(), "status".into())
+        .await
+        .map_err(io::Error::other)?;
+    println!("Current access is {current}. A new grant replaces the previous device’s access.");
+    println!("1  View for 15 minutes");
+    println!("2  View and control for 15 minutes");
+    println!("3  Desktop admin — start 15-minute sessions until revoked or this node restarts");
+    println!("4  Revoke access");
+    let mode = match prompt("Choose 1–4, or press Enter to cancel")?.as_str() {
+        "1" => "view",
+        "2" => "control",
+        "3" => "admin",
+        "4" => "off",
+        _ => {
+            println!("No changes made.");
+            return Ok(());
+        }
+    };
+    owner
+        .desktop(device.clone(), mode.into())
+        .await
+        .map_err(io::Error::other)?;
+    if mode == "off" {
+        println!("Access revoked.");
+    } else {
+        println!(
+            "Access granted. Choose an action in your browser and approve any screen sharing prompt."
+        );
+    }
     Ok(())
 }

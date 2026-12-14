@@ -121,13 +121,14 @@ impl LocalRelay {
     /// Opt this host into the first-device flow for one exact relying party.
     /// A later device must use the normal passkey-authorized join.
     pub fn with_first_device(mut self, origin: &str) -> io::Result<Self> {
-        let local = url::Url::parse(origin).is_ok_and(|u| {
-            u.scheme() == "http"
-                && u.host_str() == Some("localhost")
-                && u.port().is_some()
+        let configured = url::Url::parse(origin).is_ok_and(|u| {
+            (u.scheme() == "https"
+                || (u.scheme() == "http"
+                    && u.host_str() == Some("localhost")
+                    && u.port().is_some()))
                 && u.origin().ascii_serialization() == origin
         });
-        if origin != "https://app2.menger.sh" && !local {
+        if !configured {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid first-device origin",

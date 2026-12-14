@@ -35,11 +35,21 @@ The headless module exports `openDevice(connection, user, destination)`. Its `pa
 
 The module builds its client from the mounted application's relay and outbox IR and scopes the generated client to the supplied connection through plexus-ui's `mountNative`. Browser storage uses non-extractable Web Crypto keys with a second wrapping key in OPFS. The MLS snapshot, cursor and encrypted opened text commit in the same strict IndexedDB transaction. Keep the full browser profile and the machine's private store under the owner's control.
 
-## App2 first login
+## Optional first-device enrollment
 
-Start the host with `MENGER_FIRST_DEVICE=https://app2.menger.sh` only after the account service has reserved its destination and pinned the machine key. A test host can opt into an exact `http://localhost:PORT` origin. Leave the variable unset to disable remote invitations.
+The node owner can explicitly set `RELAY_FIRST_DEVICE_ORIGIN=https://desktop.example.org` to the exact HTTPS origin of a trusted client for initial registration. This delegates delivery of one initial invitation to the pinned service. Keep this unset for local enrollment with `relay pair`. A test host can opt into an exact `http://localhost:PORT` origin. Leave the variable unset to disable remote invitations.
 
 The account service authenticates the user and supplies the stored reservation to `RelayStore::first_device(owner, name, pin)`. The connected host checks its pinned relay and refuses replacement once it has an owner. The browser calls `device.pair(invitation, signal, pin)` with the independently stored pin. It checks that pin before WebAuthn, skips duplicate reservation and signs the RLP2 pairing request. Release the matching browser and host together. An old paired directory imports automatically.
+
+## Authorize a desktop on the node
+
+On the node, run `relay desktop`. If several nodes are running, select one with `relay desktop --destination NAME`. Match the device code and choose a permission. The local machine key authenticates this operation over the loopback listener.
+
+- View or control grants last 15 minutes. The optional desktop admin role permits new 15-minute sessions until revoked or the node restarts.
+- Revoke with the same command. Device removal also revokes access. A watch-only device cannot receive control or desktop admin.
+- The MLS endpoint identifies the sender from its authenticated session. Its desktop interface reports only that device’s permission, opens a session within its grant or surrenders the grant. The forwarding service carries ciphertext. No account role, browser-supplied identifier or remote shell command can authorize the screen.
+
+To start a provider on demand, set `RELAY_DESKTOP_PROVIDER` to the absolute path of w0vncserver in the graphical user’s node service. The node starts it after the authorized WebRTC channel connects. A private socket carries the screen and input. The provider stops with the session. The operating system can prompt for approval. A locally supplied `desktop.sock` takes precedence and its owner manages its lifetime.
 
 ## Call the machine from the paired page
 

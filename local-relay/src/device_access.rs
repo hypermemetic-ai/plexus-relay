@@ -78,7 +78,7 @@ pub mod devices {
                 let Some(can_write) = writable(&self.group, &principal) else {
                     return false;
                 };
-                if mode == "control" && !can_write {
+                if matches!(mode.as_str(), "admin" | "control") && !can_write {
                     result = Err(DeviceError::WatchOnly);
                     return false;
                 }
@@ -86,8 +86,7 @@ pub mod devices {
                 match mode.as_str() {
                     "status" => {
                         result = Ok(match mine {
-                            Some(g) if g.control => "control",
-                            Some(_) => "view",
+                            Some(g) => g.mode(),
                             None => "off",
                         }
                         .into());
@@ -101,12 +100,13 @@ pub mod devices {
                         *current = None;
                         true
                     }
-                    "view" | "control" => {
+                    "view" | "control" | "admin" => {
                         *current = Some(Grant {
                             principal,
-                            control: mode == "control",
-                            until: tokio::time::Instant::now()
-                                + std::time::Duration::from_secs(900),
+                            control: mode != "view",
+                            until: (mode != "admin").then(|| {
+                                tokio::time::Instant::now() + std::time::Duration::from_secs(900)
+                            }),
                         });
                         result = Ok(mode);
                         true
@@ -287,7 +287,10 @@ mod tests {
         let desktop = |mode: &str| owner.desktop(id.clone(), mode.into());
         assert_eq!(desktop("status").unwrap(), "off");
         assert_eq!(desktop("control").unwrap(), "control");
+        assert_eq!(desktop("admin").unwrap(), "admin");
+        assert_eq!(desktop("status").unwrap(), "admin");
         owner.watch_only(id.clone(), true).unwrap();
+        assert!(matches!(desktop("admin"), Err(DeviceError::WatchOnly)));
         assert_eq!(desktop("status").unwrap(), "off");
         assert!(matches!(desktop("control"), Err(DeviceError::WatchOnly)));
         assert_eq!(desktop("view").unwrap(), "view");

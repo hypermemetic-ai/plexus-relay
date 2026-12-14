@@ -159,7 +159,7 @@ export async function openDevice(connection: Connection, user: string, destinati
 
   // The first pairing. `shown` is given the fingerprint a machine started
   // `--confirm` shows: the person compares the two before the keystroke.
-  // The app2 service has already admitted this destination. Verify its pin
+  // A reservation can pin a destination. Verify its pin
   // before saving the invitation or opening a WebAuthn prompt. Interactive
   // pairing keeps its local confirmation callback.
   async function pair(input: string, signal?: AbortSignal, confirmation?: string | ((fingerprint: string) => void)) {

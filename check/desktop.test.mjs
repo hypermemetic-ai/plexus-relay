@@ -45,6 +45,12 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
   }, rtc);
   const id = (await owner("devices")).stdout.trim();
   const set = mode => owner("desktop", id, "--mode", mode);
+  const access = () => page.evaluate(async () => (await session.desktop()).access());
+  assert.deepEqual(await access(), {device:id,permission:"off"});
+  await set("admin");
+  assert.deepEqual(await access(), {device:id,permission:"admin"});
+  await page.evaluate(async () => (await session.desktop()).revoke());
+  assert.deepEqual(await access(), {device:id,permission:"off"});
   const keys = [];
   const sockets = [];
   const server = createServer(socket => {
@@ -124,7 +130,7 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
   const rows = entries(f.dir, "laptop");
   assert.equal(new Set(rows.map(row => row.direction)).size, 2);
   for (const {sealed} of rows) {
-    for (const text of ["a=fingerprint:", "a=ice-pwd:", "desktop.open", "RFB 003.008"]) {
+    for (const text of ["a=fingerprint:", "a=ice-pwd:", "desktop.open", "desktop.access", "desktop.revoke", "RFB 003.008"]) {
       assert.equal(sealed.includes(text), false);
     }
   }

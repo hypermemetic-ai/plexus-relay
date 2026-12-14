@@ -43,7 +43,7 @@ serde_json = "1"
 sha2 = "0.10"
 plexus-relay = { path = ".." }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }
 url = "2"
 webrtc = "0.17.4"
 uuid = { version = "1", features = ["serde"] }

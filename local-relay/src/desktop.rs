@@ -59,7 +59,9 @@ fn configuration(path: &std::path::Path) -> anyhow::Result<RTCConfiguration> {
 pub(crate) struct Grant {
     pub principal: String,
     pub control: bool,
-    pub until: tokio::time::Instant,
+    // Only a local owner can issue a standing desktop management grant.
+    // Even for that grant, each connection has its own 15-minute limit.
+    pub until: Option<tokio::time::Instant>,
 }
 
 pub(crate) struct Policy {
@@ -88,10 +90,22 @@ impl Policy {
 }
 
 impl Grant {
+    pub fn mode(&self) -> &'static str {
+        if self.until.is_none() {
+            "admin"
+        } else if self.control {
+            "control"
+        } else {
+            "view"
+        }
+    }
+
     pub fn permits(&self, principal: &str, control: bool) -> bool {
         self.principal == principal
             && (!control || self.control)
-            && tokio::time::Instant::now() < self.until
+            && self
+                .until
+                .is_none_or(|expiry| tokio::time::Instant::now() < expiry)
     }
 }
 
@@ -105,6 +119,11 @@ pub(crate) struct Context {
 pub mod desktop {
     use super::*;
     use futures::{Stream, stream};
+
+    pub struct PermissionReport {
+        pub device: String,
+        pub permission: String,
+    }
 
     pub struct Answer {
         pub request: String,
@@ -128,6 +147,39 @@ pub mod desktop {
             Self { context }
         }
 
+        /// The node identifies the caller from the sealed channel alone.
+        pub fn access(&self) -> Result<PermissionReport, DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            let grants = ctx.group.desktop.grant.borrow();
+            let writable = crate::device_access::writable(&ctx.group, &ctx.principal)
+                .ok_or(DesktopError::Denied)?;
+            let permission = grants
+                .as_ref()
+                .filter(|g| g.permits(&ctx.principal, false) && (writable || !g.control))
+                .map_or("off", Grant::mode);
+            Ok(PermissionReport {
+                device: ctx.principal.clone(),
+                permission: permission.into(),
+            })
+        }
+
+        /// Surrender only the calling device's own access.
+        pub fn revoke(&self) -> Result<(), DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            ctx.group.desktop.grant.send_if_modified(|current| {
+                if current
+                    .as_ref()
+                    .is_some_and(|g| g.principal == ctx.principal)
+                {
+                    *current = None;
+                    true
+                } else {
+                    false
+                }
+            });
+            Ok(())
+        }
+
         /// The answer is the first item. Cancelling the stream closes the peer.
         pub fn open(
             &self,
@@ -141,12 +193,20 @@ pub mod desktop {
                 "control" => true,
                 _ => return Err(DesktopError::Denied),
             };
+            let writable = crate::device_access::writable(&ctx.group, &ctx.principal)
+                .ok_or(DesktopError::Denied)?;
+            if control && !writable {
+                return Err(DesktopError::Denied);
+            }
             let mut grant = ctx.group.desktop.grant.subscribe();
             let until = grant
                 .borrow_and_update()
                 .as_ref()
                 .filter(|g| g.permits(&ctx.principal, control))
-                .map(|g| g.until)
+                .map(|g| {
+                    g.until
+                        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(900))
+                })
                 .ok_or(DesktopError::Denied)?;
             let slot = ctx
                 .group
@@ -165,13 +225,8 @@ pub mod desktop {
             let offer =
                 RTCSessionDescription::offer(sdp).map_err(|_| DesktopError::InvalidOffer)?;
             let path = ctx.group.desktop.socket.clone();
-            use std::os::unix::fs::FileTypeExt;
-            if !path
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_socket())
-            {
-                return Err(DesktopError::Unavailable);
-            }
+            let source = Source::resolve(&path, std::env::var_os("RELAY_DESKTOP_PROVIDER"))
+                .map_err(|_| DesktopError::Unavailable)?;
             let config = configuration(&path.with_file_name("desktop-ice.json"))
                 .map_err(|_| DesktopError::Unavailable)?;
             let mut closed = ctx.closed.clone();
@@ -192,7 +247,7 @@ pub mod desktop {
                     _ = grant.changed() => {},
                     _ = sleep_until(until) => {},
                     _ = tx.closed() => {},
-                    _ = run(&peer, offer, request, mode, &tx, &path, control) => {},
+                    _ = run(&peer, offer, request, mode, &tx, source, control) => {},
                 }
                 drop(tx);
                 let _ = timeout(Duration::from_secs(5), peer.close()).await;
@@ -217,13 +272,88 @@ fn data_offer(sdp: &str) -> bool {
         && sdp.lines().any(|l| l.starts_with("a=fingerprint:sha-256 "))
 }
 
+// A provider command is configured by the local node service only. No MLS
+// parameter can select an executable, destination, display or extra arguments.
+enum Source {
+    Socket(std::path::PathBuf),
+    Wayland(std::path::PathBuf),
+}
+
+impl Source {
+    fn resolve(
+        path: &std::path::Path,
+        configured: Option<std::ffi::OsString>,
+    ) -> anyhow::Result<Self> {
+        use std::os::unix::fs::FileTypeExt;
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                anyhow::ensure!(meta.file_type().is_socket());
+                Ok(Self::Socket(path.to_owned()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let provider = std::path::PathBuf::from(
+                    configured.ok_or_else(|| anyhow::anyhow!("no provider"))?,
+                );
+                anyhow::ensure!(provider.is_absolute() && provider.is_file());
+                Ok(Self::Wayland(provider))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn serve(self, dc: &DataChannel, control: bool) -> anyhow::Result<()> {
+        let provider = match self {
+            Self::Socket(path) => {
+                return bridge(dc, UnixStream::connect(path).await?, control).await;
+            }
+            Self::Wayland(provider) => provider,
+        };
+        // Start only after the authenticated data channel is up. Keep the
+        // provider scoped to this call, including while portal approval waits.
+        let dir = tempfile::Builder::new()
+            .prefix("relay-screen-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir()?;
+        let path = dir.path().join("screen.sock");
+        let mut cmd = tokio::process::Command::new(provider);
+        cmd.args(["-rfbport", "-1", "-rfbunixpath"])
+            .arg(&path)
+            .args(["-SecurityTypes", "None", "-AlwaysShared"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        if !control {
+            cmd.args(["-AcceptKeyEvents=0", "-AcceptPointerEvents=0"]);
+        }
+        let mut child = cmd.spawn()?;
+        let ready = async {
+            loop {
+                anyhow::ensure!(child.try_wait()?.is_none(), "sharing declined");
+                match UnixStream::connect(&path).await {
+                    Ok(socket) => return Ok::<_, anyhow::Error>(socket),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(80)).await
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        let socket = timeout(Duration::from_secs(60), ready).await??;
+        bridge(dc, socket, control).await
+    }
+}
+
 async fn run(
     peer: &RTCPeerConnection,
     offer: RTCSessionDescription,
     request: String,
     mode: String,
     tx: &mpsc::Sender<desktop::Answer>,
-    path: &std::path::Path,
+    source: Source,
     control: bool,
 ) -> anyhow::Result<()> {
     let (opened, mut incoming) = mpsc::channel(1);
@@ -277,14 +407,13 @@ async fn run(
             .await
             .ok_or_else(|| anyhow::anyhow!("no channel"))?;
         incoming.close();
-        let socket = UnixStream::connect(path).await?;
-        Ok::<_, anyhow::Error>((dc, socket))
+        Ok::<_, anyhow::Error>(dc)
     };
     tokio::select! {
         _ = stopped.recv() => Ok(()),
         result = async {
-            let (dc, socket) = timeout(Duration::from_secs(15), connect).await??;
-            bridge(&dc, socket, control).await
+            let dc = timeout(Duration::from_secs(15), connect).await??;
+            source.serve(&dc, control).await
         } => result,
     }
 }
