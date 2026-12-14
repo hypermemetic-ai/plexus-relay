@@ -181,6 +181,9 @@ async fn main() -> io::Result<()> {
         return Err(usage());
     }
     let mut local = LocalRelay::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
+    if let Some(origin) = std::env::var_os("MENGER_FIRST_DEVICE") {
+        local = local.with_first_device(origin.to_str().ok_or_else(usage)?)?;
+    }
     if confirm {
         local = local.confirming();
     }

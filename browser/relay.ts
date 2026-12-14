@@ -159,8 +159,14 @@ export async function openDevice(connection: Connection, user: string, destinati
 
   // The first pairing. `shown` is given the fingerprint a machine started
   // `--confirm` shows: the person compares the two before the keystroke.
-  async function pair(input: string, signal?: AbortSignal, shown?: (fingerprint: string) => void) {
+  // The app2 service has already admitted this destination. Verify its pin
+  // before saving the invitation or opening a WebAuthn prompt. Interactive
+  // pairing keeps its local confirmation callback.
+  async function pair(input: string, signal?: AbortSignal, confirmation?: string | ((fingerprint: string) => void)) {
     const token = await invitation(input, destination);
+    const shown = typeof confirmation === "function" ? confirmation : undefined;
+    const reserved = typeof confirmation === "string";
+    if (reserved && token.key !== confirmation) throw new Error("Host pin mismatch");
     const requestId = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", decode(token.secret))));
     await store.lock("pair", async () => {
       const status = await store.run((_client, s) => {
@@ -174,7 +180,7 @@ export async function openDevice(connection: Connection, user: string, destinati
         s.admissionKey = token.key;
         return { result: { previous, admitted: s.admitted, pending: !!s.request && s.requestId === requestId }, save: true };
       });
-      if (!status.admitted) {
+      if (!status.admitted && !reserved) {
         try {
           const accepted = await relay.accept(destination, token.key);
           if (accepted.user !== user || accepted.destination !== destination) throw new Error("Unexpected admission");
@@ -485,6 +491,8 @@ export async function openDevice(connection: Connection, user: string, destinati
 
   return {
     pair, send, flush, follow, connect, card, dropped, join: joinMachine,
+    pending: () => store.run((_endpoint, state) => ({ result: !!state.request })),
+    joined: () => store.run((_endpoint, state) => ({ result: state.joined === true })),
     resumePair: (signal?: AbortSignal, shown?: (fingerprint: string) => void) =>
       store.lock("pair", () => resumePair(signal, shown)),
     history: async () => (await store.history()).map(message => record(user, destination, message)),

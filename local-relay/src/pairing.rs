@@ -138,6 +138,26 @@ pub fn issue(dir: &Path, name: &str, tls_key: &str, origin: &str) -> Result<Stri
         Err(e) if e.kind() == io::ErrorKind::TimedOut => None,
         Err(e) => return Err(e.into()),
     };
+    issue_for(
+        dir,
+        name,
+        tls_key,
+        origin,
+        &verifier,
+        held.as_ref().map(|s| s.signature_key()),
+    )
+}
+
+/// The daemon already holds the state lock. Reuse its own public key rather
+/// than blocking the runtime trying to acquire that lock a second time.
+pub(crate) fn issue_for(
+    dir: &Path,
+    name: &str,
+    tls_key: &str,
+    origin: &str,
+    verifier: &Verifier,
+    machine_key: Option<[u8; 32]>,
+) -> Result<String> {
     let mut db = store::connect(dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // A running daemon may already have bound this directory to its destination.
@@ -171,10 +191,10 @@ pub fn issue(dir: &Path, name: &str, tls_key: &str, origin: &str) -> Result<Stri
         Some((n, k, false, id, key)) if n == name && k == tls_key => (id, key),
         Some(_) => anyhow::bail!("local database has a different identity"),
         None => {
-            let state = held.as_ref().ok_or_else(|| {
+            let key = machine_key.ok_or_else(|| {
                 anyhow!("a running local relay holds this directory: stop it to pair it first")
             })?;
-            (random()?.to_vec(), state.signature_key().to_vec())
+            (random()?.to_vec(), key.to_vec())
         }
     };
     let fingerprint = Sha256::digest(&mls_key);
@@ -545,6 +565,79 @@ mod tests {
                 welcome,
             )
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_device_is_scoped_to_the_reserved_host_and_refused_after_enrollment() {
+        use crate::LocalRelay;
+        use plexus::tls::Identity;
+        use simple_relay::{
+            door::Door,
+            store::{Direction, RelayStore},
+        };
+        use tokio::net::TcpListener;
+        use tokio::time::{sleep, timeout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let key = Identity::generate().unwrap();
+        let pin = key.principal();
+        let relay = Identity::generate().unwrap();
+        let open =
+            || LocalRelay::open(dir.path(), &key, relay.principal(), "alice", "work").unwrap();
+        for bad in [
+            "http://localhost:9@other.test",
+            "http://localhost:9/path",
+            "https://app2.menger.sh.example",
+            "https://other.test",
+        ] {
+            assert!(open().with_first_device(bad).is_err());
+        }
+        assert!(open().with_first_device("https://app2.menger.sh").is_ok());
+        let host = open().with_first_device("http://localhost:43117").unwrap();
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/", tcp.local_addr().unwrap());
+        let store = RelayStore::open();
+        store.accept("alice", "work", pin).unwrap();
+        let id = store.resolve("alice", "work").unwrap();
+        let door = Door::new(store.clone(), relay);
+        let listener = tokio::spawn(async move { door.serve(tcp).await });
+        let session = tokio::spawn(async move { host.session(&url).await });
+        timeout(Duration::from_secs(10), async {
+            let token = loop {
+                if let Some(token) = store.first_device("alice", "work", pin).await {
+                    break token_of(&token);
+                }
+                sleep(Duration::from_millis(10)).await;
+            };
+            assert_eq!(token["origin"], "http://localhost:43117");
+            assert_eq!(token["key"], pin);
+            assert_eq!(token["pairing"], VERSION);
+            // A misrouted request must not even rotate the live invitation.
+            assert!(store.first_device("bob", "work", pin).await.is_none());
+            assert!(store.first_device("alice", "home", pin).await.is_none());
+            assert!(
+                store
+                    .first_device("alice", "work", "unknown")
+                    .await
+                    .is_none()
+            );
+            let mut device = Endpoint::new(b"test device").unwrap();
+            let request = registration::request(&token, &mut device, true);
+            store.append(id, Direction::Inbox, &request).unwrap();
+            let welcome = loop {
+                let (mut entries, _) = store.read(id, Direction::Outbox, 0, 1).unwrap();
+                if let Some(row) = entries.pop() {
+                    break row.sealed;
+                }
+                sleep(Duration::from_millis(10)).await;
+            };
+            join(&mut device, &token, &welcome);
+            assert!(store.first_device("alice", "work", pin).await.is_none());
+        })
+        .await
+        .expect("first pairing on the loopback door");
+        session.abort();
+        listener.abort();
     }
 
     // Reopening the directory waits for the first machine's tasks to let go of it.

@@ -37,6 +37,7 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 
 pub struct LocalRelay {
     dir: PathBuf,
+    enrollment_origin: Option<String>,
     dial: Dial,
     home: String,
     expects: String,
@@ -94,6 +95,7 @@ impl LocalRelay {
         }
         let relay = Self {
             dir: dir.to_owned(),
+            enrollment_origin: None,
             dial,
             home: relay_key.into(),
             expects: door_interface(user, destination),
@@ -109,6 +111,27 @@ impl LocalRelay {
         Ok(relay)
     }
 
+    /// Opt this host into the first-device flow for one exact relying party.
+    /// A later device must use the normal passkey-authorized join.
+    pub fn with_first_device(mut self, origin: &str) -> io::Result<Self> {
+        let local = url::Url::parse(origin).is_ok_and(|u| {
+            u.scheme() == "http"
+                && u.host_str() == Some("localhost")
+                && u.port().is_some()
+                && u.origin().ascii_serialization() == origin
+        });
+        if origin != "https://app2.menger.sh" && !local {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid first-device origin",
+            ));
+        }
+        pairing::verifier(origin)?;
+        self.enrollment_origin = Some(origin.to_owned());
+        self.paired()?;
+        Ok(self)
+    }
+
     /// The directory's group, held from the first time there is one: kept
     /// in `mls.db`, or imported once from an earlier build's `local.db`.
     /// `None` until `relay pair` has made one.
@@ -116,7 +139,8 @@ impl LocalRelay {
         if let Some(machine) = self.group.machine() {
             return Ok(Some(machine));
         }
-        let Some(state) = store::open(&self.dir, OPEN_WAIT, false)? else {
+        let Some(state) = store::open(&self.dir, OPEN_WAIT, self.enrollment_origin.is_some())?
+        else {
             return Ok(None);
         };
         let [relay, key, user, destination] = &self.identity;
@@ -182,7 +206,7 @@ impl LocalRelay {
             let mut inbox = Server::new();
             let local = Inbox(machine.clone().zip(attachment.as_ref().map(|a| a.inbox())));
             simple_inbox::serve(
-                SimpleInbox::new(self.home.clone(), local.with(&self.group)),
+                SimpleInbox::new(self.home.clone(), local.with(self)),
                 &mut inbox,
                 SimpleInbox::NAMESPACE,
             );
@@ -287,18 +311,47 @@ struct Inbox(Option<(Machine, plexus_mls::Inbox)>);
 struct Gaps {
     inbox: Inbox,
     group: Arc<Group>,
+    enrollment: Option<Enrollment>,
+}
+
+struct Enrollment {
+    dir: PathBuf,
+    destination: String,
+    key: String,
+    origin: String,
 }
 
 impl Inbox {
-    fn with(self, group: &Arc<Group>) -> Gaps {
+    fn with(self, relay: &LocalRelay) -> Gaps {
         Gaps {
             inbox: self,
-            group: group.clone(),
+            group: relay.group.clone(),
+            enrollment: relay.enrollment_origin.as_ref().map(|origin| Enrollment {
+                dir: relay.dir.clone(),
+                destination: relay.identity[3].clone(),
+                key: relay.identity[1].clone(),
+                origin: origin.clone(),
+            }),
         }
     }
 }
 
 impl LocalInbox for Gaps {
+    fn invitation(&self) -> Result<String, InboxError> {
+        let e = self.enrollment.as_ref().ok_or(InboxError::Forbidden)?;
+        let (machine, _) = self.inbox.0.as_ref().ok_or(InboxError::Forbidden)?;
+        let verifier = pairing::verifier(&e.origin).map_err(|_| InboxError::Forbidden)?;
+        pairing::issue_for(
+            &e.dir,
+            &e.destination,
+            &e.key,
+            &e.origin,
+            &verifier,
+            Some(machine.state().signature_key()),
+        )
+        .map_err(|_| InboxError::Forbidden)
+    }
+
     fn position(&self, admission: u64) -> Result<u64, InboxError> {
         match &self.inbox.0 {
             Some((_, inbox)) => inbox.position(admission),
