@@ -163,7 +163,7 @@ fn owner_runs_in_a_terminal_and_rejoins_the_same_log_by_offset() {
         .build()
         .unwrap();
     rt.block_on(async {
-        use locus::locus::Locus;
+        use agent_terminal::AgentTerminal;
         use plexus::PeerInterface;
         let key = Identity::from_key_file(dir.join("relay.key")).unwrap();
         let port = fs::read_to_string(dir.join("terminal.port")).unwrap();
@@ -173,9 +173,9 @@ fn owner_runs_in_a_terminal_and_rejoins_the_same_log_by_offset() {
             .connect(&url)
             .await
             .unwrap();
-        let (connection, drive) = Connection::new(wire, Some(Locus::HASH));
+        let (connection, drive) = Connection::new(wire, Some(AgentTerminal::HASH));
         tokio::spawn(drive);
-        let client = Locus::client(connection);
+        let client = AgentTerminal::client(connection);
         tokio::time::timeout(LIMIT, async {
             loop {
                 let session = client.sessions().await.unwrap().pop().unwrap();
@@ -226,7 +226,7 @@ fn owner_runs_in_a_terminal_and_rejoins_the_same_log_by_offset() {
 
 #[tokio::test]
 async fn loopback_requires_the_machine_key_even_when_the_port_and_pin_are_known() {
-    use locus::locus::Locus;
+    use agent_terminal::AgentTerminal;
     use plexus::PeerInterface;
     let home = tempfile::tempdir().unwrap();
     let (_daemon, dir, url) = daemon(home.path());
@@ -237,10 +237,10 @@ async fn loopback_requires_the_machine_key_even_when_the_port_and_pin_are_known(
         let url = url.clone();
         async move {
             let (wire, _) = dial.connect(&url).await?;
-            let (conn, drive) = Connection::new(wire, Some(Locus::HASH));
+            let (conn, drive) = Connection::new(wire, Some(AgentTerminal::HASH));
             tokio::spawn(drive);
             conn.ready().await.map_err(std::io::Error::other)?;
-            Locus::client(conn)
+            AgentTerminal::client(conn)
                 .sessions()
                 .await
                 .map_err(std::io::Error::other)

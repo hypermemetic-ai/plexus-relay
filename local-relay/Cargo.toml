@@ -1,15 +1,19 @@
 [package]
-name = "plexus-relay-local"
+name = "plexus-locus"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [lib]
-name = "local_relay"
+name = "plexus_locus"
 
 [[bin]]
 name = "local-relay"
 path = "src/main.rs"
+
+[[bin]]
+name = "locus"
+path = "src/bin/locus.rs"
 
 [[bin]]
 name = "relay"
@@ -25,7 +29,7 @@ ed25519-dalek = "2"
 futures = "0.3"
 getrandom = "0.4"
 hkdf = "0.12"
-plexus-locus = { path = "../../locus" }
+plexus-agent-terminal = { path = "../../agent-terminal" }
 plexus-rpc = { path = "../../plexus", features = ["tls"] }
 # The sealed channel (LTRANSPORT-11): the group, its cursor, the queue and the
 # serving role. Until LTRANSPORT-14 these are paths, and the endpoint is the

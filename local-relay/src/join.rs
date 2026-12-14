@@ -534,7 +534,7 @@ pub(crate) fn join(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
     ) {
         Ok(asserted) => asserted,
         Err(refused) => {
-            eprintln!("local-relay: a join was refused: {refused}");
+            eprintln!("locus: a join was refused: {refused}");
             return Ok(());
         }
     };
@@ -543,7 +543,7 @@ pub(crate) fn join(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
         .endpoint()
         .add(&identity, &device_key, &join.key_package)
     {
-        eprintln!("local-relay: a join was refused: MLS: {e}");
+        eprintln!("locus: a join was refused: MLS: {e}");
         return Ok(());
     }
     held.sign_count = asserted.sign_count;
@@ -562,7 +562,7 @@ pub(crate) fn join(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
         params![principal, identity],
     )
     .map_err(storage)?;
-    eprintln!("local-relay: {principal} joined with a verified passkey");
+    eprintln!("locus: {principal} joined with a verified passkey");
     Ok(())
 }
 
@@ -1327,11 +1327,15 @@ mod tests {
 
     /// `echo.say` over a fresh session of `member`: the caller it answers.
     async fn caller(member: &Member) -> io::Result<String> {
+        call_service(member, "echo.say").await
+    }
+
+    async fn call_service(member: &Member, method: &str) -> io::Result<String> {
         let link = member.connect().await?;
         let (conn, driver) = plexus::Connection::new(link.channel, None);
         tokio::spawn(driver);
         let reply = conn
-            .call("echo.say", json!({"text": "who"}))
+            .call(method, json!({"text": "who"}))
             .await
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
         let reply: Value = serde_json::from_str(reply.get()).unwrap();
@@ -1367,9 +1371,15 @@ mod tests {
         let serving = {
             let (machine, group) = (machine.clone(), group.clone());
             tokio::task::spawn_local(async move {
-                let locus = locus::locus::Locus::default();
+                let terminal = agent_terminal::AgentTerminal::default();
+                let services = [crate::authorized_service(
+                    crate::Device::can_write,
+                    |_, server| {
+                        crate::echo::serve(crate::echo::Echo, server, "extra");
+                    },
+                )];
                 while let Ok(link) = machine.accept().await {
-                    if let Some(session) = serve_device(&group, &locus, link) {
+                    if let Some(session) = serve_device(&group, &terminal, &services, link) {
                         tokio::spawn(session);
                     }
                 }
@@ -1442,6 +1452,14 @@ mod tests {
             Some(false)
         );
         assert_eq!(crate::device_access::writable(&group, &bea_key), Some(true));
+
+        // Same controller, different authorized service sets.
+        assert!(call_service(&ada_member, "extra.say").await.is_err());
+        assert_eq!(
+            call_service(&bea_member, "extra.say").await.unwrap(),
+            bea_key
+        );
+        assert_eq!(caller(&ada_member).await.unwrap(), ada_key);
 
         // ada removed: bea keeps working, ada is served no more.
         owner.remove(ada_key.clone()).await.unwrap();

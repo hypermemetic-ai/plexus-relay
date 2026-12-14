@@ -6,7 +6,7 @@ mod desktop;
 mod device_access;
 pub use device_access::devices;
 #[cfg(test)]
-extern crate self as local_relay;
+extern crate self as plexus_locus;
 pub mod join;
 pub mod pairing;
 mod store;
@@ -36,7 +36,39 @@ use tokio::time::{Instant, sleep, timeout};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-pub struct LocalRelay {
+/// A service is selected locally for a specific authenticated device.
+/// Check can_write at each modifying RPC, including on an established session.
+#[derive(Clone)]
+pub struct Device {
+    group: Arc<Group>,
+    principal: String,
+}
+
+impl Device {
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+
+    pub fn can_write(&self) -> bool {
+        device_access::writable(&self.group, &self.principal) == Some(true)
+    }
+}
+
+type Mount = Box<dyn Fn(&Device, &mut Server) + Send + Sync>;
+
+fn authorized_service(
+    allowed: impl Fn(&Device) -> bool + Send + Sync + 'static,
+    mount: impl Fn(Device, &mut Server) + Send + Sync + 'static,
+) -> Mount {
+    Box::new(move |device, server| {
+        if allowed(device) {
+            mount(device.clone(), server);
+        }
+    })
+}
+
+/// The computer's controller for authorized Plexus services.
+pub struct Locus {
     dir: PathBuf,
     enrollment_origin: Option<String>,
     dial: Dial,
@@ -45,7 +77,8 @@ pub struct LocalRelay {
     /// The relay, this machine's TLS key, the person and the destination.
     identity: [String; 4],
     group: Arc<Group>,
-    locus: locus::locus::Locus,
+    terminal: agent_terminal::AgentTerminal,
+    services: Vec<Mount>,
     /// Started `--confirm`: a first pairing waits for a keystroke here.
     confirm: Arc<AtomicBool>,
 }
@@ -82,7 +115,29 @@ pub(crate) fn machine_of(state: State, confirm: Arc<AtomicBool>) -> io::Result<M
     Machine::new(state.with_entries(pairing::Pairing { confirm }))
 }
 
-impl LocalRelay {
+impl Locus {
+    /// Add one service to authorized sessions. The controller derives the
+    /// device from MLS. A remote caller cannot choose the mounts or identity.
+    /// The admission predicate runs on connection. Services retain their own
+    /// method and resource permissions throughout the session.
+    ///
+    /// ```
+    /// use plexus_locus::{Device, Locus, echo};
+    /// fn add_echo(locus: Locus) -> Locus {
+    ///     locus.with_service(Device::can_write, |_, server| {
+    ///         echo::serve(echo::Echo, server, "extra");
+    ///     })
+    /// }
+    /// ```
+    pub fn with_service(
+        mut self,
+        allowed: impl Fn(&Device) -> bool + Send + Sync + 'static,
+        mount: impl Fn(Device, &mut Server) + Send + Sync + 'static,
+    ) -> Self {
+        self.services.push(authorized_service(allowed, mount));
+        self
+    }
+
     pub fn open(
         dir: &Path,
         me: &Identity,
@@ -108,9 +163,10 @@ impl LocalRelay {
                 desktop: desktop::Policy::new(dir),
                 ..Default::default()
             }),
-            locus: locus::locus::Locus::new(
-                Box::new(locus::terminal::pty::Pty),
-                locus::Programs::load(&dir.join("locus.json"))?,
+            services: Vec::new(),
+            terminal: agent_terminal::AgentTerminal::new(
+                Box::new(agent_terminal::terminal::pty::Pty),
+                agent_terminal::Programs::load(&dir.join("locus.json"))?,
             ),
             confirm: Arc::default(),
         };
@@ -181,7 +237,7 @@ impl LocalRelay {
     }
 
     /// Hold each first pairing for a keystroke at the machine (`--confirm`):
-    /// [`LocalRelay::confirm`] shows it and takes the keystroke.
+    /// [`Locus::confirm`] shows it and takes the keystroke.
     pub fn confirming(self) -> Self {
         self.confirm.store(true, Ordering::SeqCst);
         self
@@ -212,12 +268,12 @@ impl LocalRelay {
             &mut server,
             "devices",
         );
-        locus::locus::serve(
-            self.locus.clone(),
+        agent_terminal::locus::serve(
+            self.terminal.clone(),
             &mut server,
-            locus::locus::Locus::NAMESPACE,
+            agent_terminal::AgentTerminal::NAMESPACE,
         );
-        server.hello(locus::locus::Locus::HASH);
+        server.hello(agent_terminal::AgentTerminal::HASH);
         Arc::new(server)
     }
 
@@ -272,10 +328,10 @@ impl LocalRelay {
         }
     }
 
-    /// A device's session, served as its key, with locus's writes gated on
+    /// A device's session, served as its key, with agent terminal writes gated on
     /// that device's permission. A member with no device row has no session.
     fn serve(&self, link: Link, served: &mut JoinSet<io::Result<()>>) {
-        if let Some(session) = serve_device(&self.group, &self.locus, link) {
+        if let Some(session) = serve_device(&self.group, &self.terminal, &self.services, link) {
             served.spawn(session);
         }
     }
@@ -287,7 +343,7 @@ impl LocalRelay {
         loop {
             let began = Instant::now();
             if let Err(e) = self.session(url).await {
-                eprintln!("local-relay: {e}");
+                eprintln!("locus: {e}");
             }
             if began.elapsed() > HANDSHAKE {
                 backoff = initial;
@@ -302,7 +358,8 @@ impl LocalRelay {
 /// device row. Each device has its own row, so its own permission.
 pub(crate) fn serve_device(
     group: &Arc<Group>,
-    locus: &locus::locus::Locus,
+    terminal: &agent_terminal::AgentTerminal,
+    services: &[Mount],
     link: Link,
 ) -> Option<impl std::future::Future<Output = io::Result<()>> + Send + 'static> {
     let principal = link.principal;
@@ -323,16 +380,25 @@ pub(crate) fn serve_device(
         return None;
     }
     let group = group.clone();
-    let device = principal.clone();
+    let device = Device {
+        group: group.clone(),
+        principal: principal.clone(),
+    };
     let (lifetime, closed) = tokio::sync::watch::channel(());
     let context = desktop::Context {
         group: group.clone(),
         principal: principal.clone(),
         closed,
     };
-    let server = echo_activation::with_desktop(
-        locus.with_write_access(move || device_access::writable(&group, &device) == Some(true)),
+    let writer = device.clone();
+    let server = echo_activation::session_server(
+        terminal.with_write_access(move || writer.can_write()),
         Some(context),
+        |server| {
+            for service in services {
+                service(&device, server);
+            }
+        },
     );
     Some(async move {
         let _lifetime = lifetime;
@@ -376,7 +442,7 @@ struct Enrollment {
 }
 
 impl Inbox {
-    fn with(self, relay: &LocalRelay) -> Gaps {
+    fn with(self, relay: &Locus) -> Gaps {
         Gaps {
             inbox: self,
             group: relay.group.clone(),
@@ -418,13 +484,13 @@ impl LocalInbox for Gaps {
             return Err(InboxError::Forbidden);
         };
         let before = machine.state().position().map_err(|e| {
-            eprintln!("local-relay: {e}");
+            eprintln!("locus: {e}");
             InboxError::CouldNotKeep
         })?;
         let last_lost = inbox.gap(first)?;
         if last_lost > before {
             eprintln!(
-                "local-relay: inbox offsets {} through {last_lost} expired before delivery; first available is {first}",
+                "locus: inbox offsets {} through {last_lost} expired before delivery; first available is {first}",
                 before + 1
             );
             let kept = self.group.read(|db| {
@@ -434,7 +500,7 @@ impl LocalInbox for Gaps {
                 )
             });
             if let Some(Err(e)) = kept {
-                eprintln!("local-relay: mls.db: {e}");
+                eprintln!("locus: mls.db: {e}");
             }
         }
         Ok(last_lost)
@@ -585,8 +651,7 @@ mod tests {
                 });
 
                 let local =
-                    LocalRelay::open(dir.path(), &machine, home.principal(), user, "laptop")
-                        .unwrap();
+                    Locus::open(dir.path(), &machine, home.principal(), user, "laptop").unwrap();
                 let url = url.clone();
                 let running = tokio::spawn(async move { local.session(&url).await });
                 let (wire, peer) = listen.accept(tcp.accept().await.unwrap().0).await.unwrap();

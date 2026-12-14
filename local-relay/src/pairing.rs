@@ -435,7 +435,7 @@ fn pair(keep: &mut Keep<'_>, payload: &[u8], confirm: bool) -> io::Result<()> {
     let enrollment = match enroll(keep.endpoint(), &verifier, &key, &group, payload, None) {
         Ok(enrollment) => enrollment,
         Err(e) => {
-            eprintln!("local-relay: a pairing request was refused: {e}");
+            eprintln!("locus: a pairing request was refused: {e}");
             return Ok(());
         }
     };
@@ -471,7 +471,7 @@ fn admit(keep: &mut Keep<'_>, group: &[u8], enrollment: Enrollment) -> io::Resul
         &enrollment.signing_key,
         &enrollment.key_package,
     ) {
-        eprintln!("local-relay: a pairing request was refused: MLS: {e}");
+        eprintln!("locus: a pairing request was refused: MLS: {e}");
         return Ok(());
     }
     let tx = keep.transaction();
@@ -646,7 +646,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_device_is_scoped_to_the_reserved_host_and_refused_after_enrollment() {
-        use crate::LocalRelay;
+        use crate::Locus;
         use plexus::tls::Identity;
         use simple_relay::{
             door::Door,
@@ -660,7 +660,7 @@ mod tests {
         let pin = key.principal();
         let relay = Identity::generate().unwrap();
         let open =
-            || LocalRelay::open(dir.path(), &key, relay.principal(), "alice", "work").unwrap();
+            || Locus::open(dir.path(), &key, relay.principal(), "alice", "work").unwrap();
         for bad in [
             "http://localhost:9@other.test",
             "http://localhost:9/path",

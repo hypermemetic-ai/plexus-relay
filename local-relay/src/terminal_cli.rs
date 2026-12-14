@@ -1,6 +1,6 @@
 //! The machine's own terminal joins over mutually pinned loopback TLS.
 use futures::StreamExt;
-use locus::locus::{Frame, Locus};
+use agent_terminal::{locus::Frame, AgentTerminal};
 use plexus::{
     Connection, PeerInterface, Server,
     tls::{Dial, Identity, Listen},
@@ -82,7 +82,7 @@ pub async fn connect(dir: &Path, me: &Identity) -> io::Result<Connection> {
     let url = format!("wss://127.0.0.1:{port}/");
     timeout(Duration::from_secs(10), async {
         let (wire, _) = Dial::new(me, me.principal())?.connect(&url).await?;
-        let (conn, driver) = Connection::new(wire, Some(Locus::HASH));
+        let (conn, driver) = Connection::new(wire, Some(AgentTerminal::HASH));
         tokio::spawn(driver);
         conn.ready().await.map_err(io::Error::other)?;
         Ok(conn)
@@ -90,7 +90,7 @@ pub async fn connect(dir: &Path, me: &Identity) -> io::Result<Connection> {
     .await?
 }
 
-type Client = <Locus as PeerInterface>::Client;
+type Client = <AgentTerminal as PeerInterface>::Client;
 
 fn window_size() -> Option<(u16, u16)> {
     let window = tcgetwinsize(io::stdin()).ok()?;
@@ -172,7 +172,7 @@ pub async fn join(client: &Client, id: &str, after: Option<u64>) -> io::Result<(
     let mut interrupted = signal(SignalKind::interrupt())?;
     let mut display = io::stdout()
         .is_terminal()
-        .then(locus::terminal::DisplayFilter::default);
+        .then(agent_terminal::terminal::DisplayFilter::default);
     let _raw = RawTerminal::enter()?;
     let typing = type_keys(client, id);
     tokio::pin!(typing);

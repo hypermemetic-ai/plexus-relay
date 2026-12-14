@@ -3,7 +3,7 @@
 mod paired;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::future::LocalBoxFuture;
-use local_relay::LocalRelay;
+use plexus_locus::Locus;
 use paired::Paired;
 use plexus::tls::{Dial, Identity};
 use plexus::{Caller, Connection, PeerInterface, Server, peer};
@@ -132,8 +132,8 @@ impl Fixture {
         self.dir.path().join(format!("local-{seed}"))
     }
 
-    fn local(&self, user: u8, seed: u8, name: &str) -> LocalRelay {
-        LocalRelay::open(
+    fn local(&self, user: u8, seed: u8, name: &str) -> Locus {
+        Locus::open(
             &self.local_dir(seed),
             &key(seed),
             key(RELAY).principal(),
@@ -812,7 +812,7 @@ async fn a_device_paired_before_connects_as_its_key_and_keeps_its_permission() {
     )
     .unwrap();
     let link = timeout(WAIT, member.connect()).await.unwrap().unwrap();
-    let (conn, driver) = Connection::new(link.channel, Some(local_relay::echo::HASH));
+    let (conn, driver) = Connection::new(link.channel, Some(plexus_locus::echo::HASH));
     tokio::spawn(driver);
     let reply = call(&conn, "echo.say", json!({"text":"again"})).await;
     assert_eq!(reply, json!({"text":"again","caller":device}));

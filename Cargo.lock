@@ -2403,6 +2403,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plexus-agent-terminal"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "httparse",
+ "libc",
+ "plexus-rpc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tungstenite",
+ "vt100",
+]
+
+[[package]]
 name = "plexus-credentials"
 version = "0.0.0"
 dependencies = [
@@ -2439,17 +2456,37 @@ dependencies = [
 name = "plexus-locus"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64 0.22.1",
+ "ed25519-dalek",
  "futures",
- "httparse",
- "libc",
+ "getrandom 0.4.3",
+ "hkdf 0.12.4",
+ "hmac 0.12.1",
+ "p256 0.13.2",
+ "plexus-agent-terminal",
+ "plexus-credentials",
+ "plexus-mls",
+ "plexus-mls-endpoint",
+ "plexus-relay",
  "plexus-rpc",
+ "plexus-transport-mls",
+ "plexus-transport-webrtc",
  "portable-pty",
+ "rusqlite",
+ "rustix",
  "serde",
+ "serde_cbor_2",
  "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
- "tungstenite",
- "vt100",
+ "url",
+ "uuid",
+ "webauthn-rs-core",
+ "webrtc",
 ]
 
 [[package]]
@@ -2534,43 +2571,6 @@ dependencies = [
  "plexus-rpc",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "plexus-relay-local"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "base64 0.22.1",
- "ed25519-dalek",
- "futures",
- "getrandom 0.4.3",
- "hkdf 0.12.4",
- "hmac 0.12.1",
- "p256 0.13.2",
- "plexus-credentials",
- "plexus-locus",
- "plexus-mls",
- "plexus-mls-endpoint",
- "plexus-relay",
- "plexus-rpc",
- "plexus-transport-mls",
- "plexus-transport-webrtc",
- "portable-pty",
- "rusqlite",
- "rustix",
- "serde",
- "serde_cbor_2",
- "serde_json",
- "sha1 0.10.7",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "url",
- "uuid",
- "webauthn-rs-core",
- "webrtc",
 ]
 
 [[package]]

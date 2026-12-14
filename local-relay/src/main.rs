@@ -7,22 +7,22 @@ use std::{
 
 mod terminal_cli;
 
-use local_relay::{LocalRelay, devices::Devices, join, pairing};
-use locus::locus::Locus;
+use agent_terminal::AgentTerminal;
 use plexus::PeerInterface;
 use plexus::tls::Identity;
+use plexus_locus::{Locus, devices::Devices, join, pairing};
 
 const USAGE: &str = "\
-relay pair --name NAME [--origin http://localhost:PORT]
-relay --destination NAME --server-key PIN --user PERSON --url wss://HOST:PORT [--confirm]
-relay card [--destination NAME]
-relay run PROGRAM [--cwd DIR] [--destination NAME]
-relay join SESSION [--after OFFSET] [--destination NAME]
-relay approve-join [--data DIR]
-relay devices | audit [--destination NAME]
-relay watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
-relay share DEVICE --mode clipboard|file < input
-relay desktop [DEVICE] [--mode off|view|control|admin] [--destination NAME]
+locus pair --name NAME [--origin http://localhost:PORT]
+locus --destination NAME --server-key PIN --user PERSON --url wss://HOST:PORT [--confirm]
+locus card [--destination NAME]
+locus run PROGRAM [--cwd DIR] [--destination NAME]
+locus join SESSION [--after OFFSET] [--destination NAME]
+locus approve-join [--data DIR]
+locus devices | audit [--destination NAME]
+locus watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
+locus share DEVICE --mode clipboard|file < input
+locus desktop [DEVICE] [--mode off|view|control|admin] [--destination NAME]
 All commands accept --data DIR and --key-file FILE.";
 
 fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {
@@ -146,7 +146,7 @@ async fn main() -> io::Result<()> {
         let conn = terminal_cli::connect(&dir, &me).await?;
         match command {
             "run" | "join" => {
-                let client = Locus::client(conn);
+                let client = AgentTerminal::client(conn);
                 let id = if command == "run" {
                     let cwd = get("--cwd")
                         .map_or_else(std::env::current_dir, |p| Ok(PathBuf::from(p)))?;
@@ -239,7 +239,7 @@ async fn main() -> io::Result<()> {
     if !url.starts_with("wss://") {
         return Err(usage());
     }
-    let mut local = LocalRelay::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
+    let mut local = Locus::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
     if let Some(origin) = std::env::var_os("RELAY_FIRST_DEVICE_ORIGIN") {
         local = local.with_first_device(origin.to_str().ok_or_else(usage)?)?;
     }
@@ -262,9 +262,9 @@ async fn main() -> io::Result<()> {
     });
     let confirming = async {
         if let Err(e) = local.confirm(lines, |said| println!("{said}")).await {
-            eprintln!("local-relay: confirming pairings: {e}");
+            eprintln!("locus: confirming pairings: {e}");
         }
-        eprintln!("local-relay: no more input: further first pairings wait unconfirmed");
+        eprintln!("locus: no more input: further first pairings wait unconfirmed");
         futures::future::pending::<()>().await
     };
     tokio::join!(local.run(url), confirming);

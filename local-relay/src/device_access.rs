@@ -257,7 +257,7 @@ pub mod devices {
 use devices::DeviceError;
 
 fn failed(error: impl std::fmt::Display) -> DeviceError {
-    eprintln!("local-relay: device policy: {error}");
+    eprintln!("locus: device policy: {error}");
     DeviceError::Storage
 }
 
@@ -286,7 +286,7 @@ pub(crate) fn writable(group: &Group, principal: &str) -> Option<bool> {
             .optional()
         })?
         .unwrap_or_else(|e| {
-            eprintln!("local-relay: device policy: {e}");
+            eprintln!("locus: device policy: {e}");
             None
         })
 }

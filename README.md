@@ -1,6 +1,19 @@
 # simple-relay
 
-A standalone Plexus service keeps an inbox and an outbox of opaque bytes for each accepted destination. The machine and browser are members of an MLS group. The local relay serves `SimpleInbox` over a mutually pinned TLS connection, opens incoming private messages and serves a second Plexus connection to its paired browser. The application's public tree mounts the relay at `simple_relay`. Plexus names the generated interface `simple-relay`.
+A standalone Plexus service keeps an inbox and an outbox of opaque bytes for each accepted destination. The machine and browser are members of an MLS group. The locus serves `SimpleInbox` over a mutually pinned TLS connection, opens incoming private messages and serves a second Plexus connection to its paired browser. The application's public tree mounts the relay at `simple_relay`. Plexus names the generated interface `simple-relay`.
+
+## What runs where
+
+```
+browser ↔ relay (sealed messages) ↔ locus (computer)
+                                    ├─ agent terminal → Codex or Claude
+                                    ├─ desktop
+                                    └─ additional Plexus services
+```
+
+Install the locus on the computer. The `plexus-locus` package builds `locus` and the compatibility commands `relay` and `local-relay`. They share keys, pairing state and configuration. Build beside the `agent-terminal` checkout (`plexus-agent-terminal`). Existing clients still call its `locus.*` methods.
+
+Use `Locus::with_service` to register another service locally. The controller checks the paired device at connection time. Each service must enforce its own permissions on each call. Use `Device::can_write()` for the current input permission.
 
 ## The client alone
 
@@ -20,7 +33,7 @@ For a local device, build and issue its first invitation on the machine. Choose 
 
 ```sh
 cargo build --locked --target-dir target --workspace
-target/debug/relay pair --name laptop --origin http://localhost:43117
+target/debug/locus pair --name laptop --origin http://localhost:43117
 ```
 
 Paste the printed string directly into the enrolling client. The string expires after five minutes. Before enrollment, running the command again rotates the secret. The token carries the public TLS principal, MLS signing key and fingerprint, destination group, origin and one-time secret. By default the local relay keeps a private directory per destination under `~/.local/share/simple-relay`. Both commands accept the same `--data DIR` and `--key-file FILE` overrides.
@@ -28,7 +41,7 @@ Paste the printed string directly into the enrolling client. The string expires 
 Start the daemon using the service's public TLS pin, the signed-in person's principal, and the service's private door address. These three parameters are provisioned separately from the invitation.
 
 ```sh
-target/debug/relay --destination laptop --server-key "$service_pin" --user "$person" --url "$door"
+target/debug/locus --destination laptop --server-key "$service_pin" --user "$person" --url "$door"
 ```
 
 The headless module exports `openDevice(connection, user, destination)`. Its `pair` method accepts the printed string, runs WebAuthn registration, and checks the Welcome's signer. `send(text)` seals a message. Iterate `follow(signal)` for opened replies and use `history()` after a reload. If a send acknowledgment is lost, `flush()` retries its saved ciphertext. After an interrupted pairing, `resumePair()` can recover a posted Welcome using the saved pins. A message record includes the ciphertext, opened text, user, destination, direction, offset, byte count and visible MLS header fields. The service supplies a timestamp for outbox entries. Inbox sends return only the offset, so their record carries `at: null`.

@@ -5,7 +5,7 @@ use std::io;
 async fn main() -> io::Result<()> {
     let (client, service) = plexus::pair();
     tokio::spawn(
-        local_relay::paired_server(Default::default())
+        plexus_locus::paired_server(Default::default())
             .serve_as(service, plexus::Caller::new("generator")),
     );
     let (conn, driver) = plexus::Connection::new(client, None);

@@ -12,13 +12,14 @@ pub fn echo_server() -> Arc<plexus::Server> {
     Arc::new(with_echo())
 }
 
-pub fn paired_server(locus: locus::locus::Locus) -> Arc<plexus::Server> {
-    with_desktop(locus, None)
+pub fn paired_server(terminal: agent_terminal::AgentTerminal) -> Arc<plexus::Server> {
+    session_server(terminal, None, |_| {})
 }
 
-pub(crate) fn with_desktop(
-    locus: locus::locus::Locus,
+pub(crate) fn session_server(
+    terminal: agent_terminal::AgentTerminal,
     context: Option<crate::desktop::Context>,
+    register: impl FnOnce(&mut plexus::Server),
 ) -> Arc<plexus::Server> {
     use crate::desktop::desktop;
     let mut server = with_echo();
@@ -67,7 +68,12 @@ pub(crate) fn with_desktop(
         &mut server,
         desktop::Desktop::NAMESPACE,
     );
-    locus::locus::serve(locus, &mut server, locus::locus::Locus::NAMESPACE);
+    agent_terminal::locus::serve(
+        terminal,
+        &mut server,
+        agent_terminal::AgentTerminal::NAMESPACE,
+    );
+    register(&mut server);
     // Existing pages pin Echo at hello. The terminal client binds at locus._hash.
     server.hello(echo::Echo::HASH);
     Arc::new(server)

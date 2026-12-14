@@ -117,21 +117,21 @@ Run from `simple-relay/`. The `target/` profile scripts were disposable instrume
 | `TMPDIR="$PWD/target" node --test target/slow-before.test.mjs` | Original build failed throughput at 4.4 frames/s |
 | `cargo build --locked --target-dir target -p simple-relay -p local-relay` and `cargo build --locked --target-dir target --example check-service` | Both crates and the fixture built |
 | `npm --prefix browser run build` and `npm --prefix browser run test:contract` | Browser built, both generated-client contracts passed |
-| `cargo test --locked --target-dir target -p local-relay --lib -- channel::tests device_access::tests` | Eight passed |
-| `TMPDIR="$PWD/target" cargo test --locked --target-dir target -p local-relay --test terminal` | Both passed |
+| `cargo test --locked --target-dir target -p plexus-locus --lib -- channel::tests device_access::tests` | Eight passed |
+| `TMPDIR="$PWD/target" cargo test --locked --target-dir target -p plexus-locus --test terminal` | Both passed |
 | `TMPDIR="$PWD/target" node --test check/channel.test.mjs` | Seven passed on the final run. Sequential calls measured 49.1 ms median and 51.7 ms p95 |
 | `TMPDIR="$PWD/target" node --test --test-name-pattern="unsealed input" check/channel.test.mjs` | Five consecutive isolated passes |
 | `TMPDIR="$PWD/target" node --test check/terminal.test.mjs` | Both passed |
 | `TMPDIR="$PWD/target" node --test --test-name-pattern='aborted open\|lost send reply\|transfers its outbox reader' check/relay.test.mjs check/prototype.test.mjs` | Three passed |
 | `TMPDIR="$PWD/target" node --test check/channel-performance.test.mjs` | Five passed. An earlier test snapshot raced the durable append. The final test waits for saturation and verifies every ciphertext size against SQLite |
 | `TMPDIR="$PWD/target" node --test check/terminal-performance.test.mjs` | Final run passed. The repeat measurements and misses appear above |
-| `cargo fmt -p simple-relay -p local-relay -- --check` and `git diff --check` | Both passed |
+| `cargo fmt -p simple-relay -p plexus-locus -- --check` and `git diff --check` | Both passed |
 
 For the additional SQLite profile, the scratch directory used `prof="$PWD/target/sqlite-profile"` and `base="$prof/old/w/simple-relay"`. These commands built the original sources and executed both profiles. Both terminal runs passed their assertions.
 
 ```sh
 git archive b142f48 | tar -x -C "$base"
-CARGO_BUILD_BUILD_DIR="$prof/obj" cargo build --locked --offline --manifest-path "$base/Cargo.toml" --target-dir "$base/target" -p local-relay --bin relay
+CARGO_BUILD_BUILD_DIR="$prof/obj" cargo build --locked --offline --manifest-path "$base/Cargo.toml" --target-dir "$base/target" -p plexus-locus --bin relay
 browser/node_modules/.bin/tsc -p "$base/browser/tsconfig.json"
 cc -Wall -Wextra -O2 -fPIC -shared -o "$prof/sync.so" "$prof/sync.c" -ldl
 bash "$prof/run.sh"
@@ -145,18 +145,18 @@ All commands below ran from `simple-relay/` on 2026-12-03.
 | Command | Result |
 | --- | --- |
 | `cargo build --locked --target-dir target -p simple-relay -p local-relay` | Both crates built |
-| `cargo test --locked --target-dir target -p local-relay --test pair_command pair_command_prints_one_invitation_and_rotates_only_its_secret` | 1 passed |
-| `cargo test --locked --target-dir target -p local-relay --lib pairing::tests` | 2 passed, including a wrong challenge and a fresh enrollment using a spent secret |
-| `cargo test --locked --target-dir target -p local-relay --lib -- reopened_store_scopes_cursors_gaps_and_pending_echoes_to_the_admission a_lost_post_answer_is_retried_after_reopening_without_a_second_outbox_entry` | 2 passed |
-| `SIMPLE_RELAY_BIN="$PWD/target/debug/simple-relay" cargo test --locked --target-dir target -p local-relay --test peer -- offline_entries_arrive_once_in_order_and_echo_on_reconnect relay_restarts_after_append_and_local_dials_again silent_session_expires_and_the_same_key_replaces_it retention_gap_is_durable_visible_and_delivery_resumes first_claimant_cannot_receive_the_local_relays_bytes hundred_connected_relays_keep_their_own_logs_outside_the_tree` | 6 passed |
-| `SIMPLE_RELAY_BIN="$PWD/target/debug/simple-relay" cargo test --locked --target-dir target -p local-relay --test peer -- unknown_key_is_refused_before_the_peer_offer different_deliver_signature_is_refused_before_post` | 2 passed |
+| `cargo test --locked --target-dir target -p plexus-locus --test pair_command pair_command_prints_one_invitation_and_rotates_only_its_secret` | 1 passed |
+| `cargo test --locked --target-dir target -p plexus-locus --lib pairing::tests` | 2 passed, including a wrong challenge and a fresh enrollment using a spent secret |
+| `cargo test --locked --target-dir target -p plexus-locus --lib -- reopened_store_scopes_cursors_gaps_and_pending_echoes_to_the_admission a_lost_post_answer_is_retried_after_reopening_without_a_second_outbox_entry` | 2 passed |
+| `SIMPLE_RELAY_BIN="$PWD/target/debug/simple-relay" cargo test --locked --target-dir target -p plexus-locus --test peer -- offline_entries_arrive_once_in_order_and_echo_on_reconnect relay_restarts_after_append_and_local_dials_again silent_session_expires_and_the_same_key_replaces_it retention_gap_is_durable_visible_and_delivery_resumes first_claimant_cannot_receive_the_local_relays_bytes hundred_connected_relays_keep_their_own_logs_outside_the_tree` | 6 passed |
+| `SIMPLE_RELAY_BIN="$PWD/target/debug/simple-relay" cargo test --locked --target-dir target -p plexus-locus --test peer -- unknown_key_is_refused_before_the_peer_offer different_deliver_signature_is_refused_before_post` | 2 passed |
 | `cargo test --locked -p simple-relay --example check-service --target-dir target stand_in_requires_its_session_url_and_page_origin` | 1 passed |
 | `cargo test --locked -p simple-relay --lib --target-dir target contract_tests::served_ir_pins_the_surface_and_opaque_byte_types` | 1 passed |
 | `cargo test --locked -p simple-relay --lib --target-dir target contract_tests::read_and_watch_report_the_first_retained_offset` | 1 passed |
 | `AXON_BIN="$PWD/target/axon-build/debug/axon" cargo test --locked -p simple-relay --test axon --target-dir target axon_reads_the_same_outbox_after_a_process_restart` | 1 passed |
 | `cargo build --release --locked -p simple-relay --example check-service --target-dir target` | Built |
 | `target/release/examples/check-service` | Exited 1 with “check-service requires a debug build” before binding |
-| `cargo fmt -p simple-relay -p local-relay -- --check`, `rustfmt --edition 2024 --check local-relay/tests/support/registration.rs`, `git diff --check` | Passed |
+| `cargo fmt -p simple-relay -p plexus-locus -- --check`, `rustfmt --edition 2024 --check local-relay/tests/support/registration.rs`, `git diff --check` | Passed |
 
 ## Dependency notes
 

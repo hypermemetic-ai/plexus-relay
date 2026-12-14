@@ -4,8 +4,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{path::Path, process::Command, time::SystemTime};
 
-fn issue(dir: &Path) -> Value {
-    let result = Command::new(env!("CARGO_BIN_EXE_relay"))
+fn issue(binary: &str, dir: &Path) -> Value {
+    let result = Command::new(binary)
         .args(["pair", "--name", "work", "--data"])
         .arg(dir)
         .output()
@@ -21,8 +21,8 @@ fn issue(dir: &Path) -> Value {
 #[test]
 fn pair_command_prints_one_invitation_and_rotates_only_its_secret() {
     let dir = tempfile::tempdir().unwrap();
-    let first = issue(dir.path());
-    let second = issue(dir.path());
+    let first = issue(env!("CARGO_BIN_EXE_relay"), dir.path());
+    let second = issue(env!("CARGO_BIN_EXE_locus"), dir.path());
     let key = Identity::from_key_file(dir.path().join("relay.key")).unwrap();
     assert_eq!(first["key"], key.principal());
     assert_eq!(first["name"], "work");
