@@ -313,6 +313,18 @@ test("named local approvals register separate passkeys and survive removal of th
   await f.startLocal(name);
   await deadline((async()=>{ for (;;) { try { await devices(f,name); return; } catch (error) { if (!error.stderr?.includes("Connection refused")) throw error; await new Promise(r=>setTimeout(r,50)); } } })(),"owner socket ready",3000);
   assert.equal(await audit(),before);
+  // Lost browser recovery uses a separate host approval and a new browser
+  // identity. The replacement cannot resurrect the original passkey or key.
+  const replacement=await f.device(name);
+  const approval=JSON.parse((await run(join(bin,"relay"),["approve-join","--data",dir])).stdout);
+  await deadline(replacement.page.evaluate(({card,secret})=>
+    device.join(card,undefined,{name:"Replacement",secret}),approval),"trusted computer recovery");
+  const recovered=await replacement.page.evaluate(async()=>{
+    const session=await device.connect();
+    return (await session.echo.say("recovered")).caller;
+  });
+  assert.ok(recovered!==first && recovered!==second);
+  assert.deepEqual(await devices(f,name),[second+"\tPhone",recovered+"\tReplacement"].sort());
 });
 
 test("App2 upgrades a shared-passkey group without displacing its current browser", {timeout:60000}, async t => {
