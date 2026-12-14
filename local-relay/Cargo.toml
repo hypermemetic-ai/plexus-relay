@@ -45,6 +45,7 @@ plexus-rpc = { path = "../../plexus", features = ["tls"] }
 # serving role. Until LTRANSPORT-14 these are paths, and the endpoint is the
 # one plexus-mls is built on, so the graph holds one.
 plexus-mls = { path = "../../plexus/mls" }
+plexus-permissions = { path = "../../plexus/permissions" }
 plexus-mls-endpoint = { path = "../../plexus-transport/crates/plexus-transport-mls/endpoint" }
 plexus-transport-mls = { path = "../../plexus-transport/crates/plexus-transport-mls" }
 # A passkey's registration and assertions over a challenge that names its

@@ -6,6 +6,7 @@ use std::{
 };
 
 mod public_host;
+mod group_host;
 mod terminal_cli;
 
 #[cfg(unix)]
@@ -15,6 +16,7 @@ use plexus::tls::Identity;
 use plexus_locus::{Locus, devices::Devices, join, pairing};
 
 const USAGE: &str = "\
+locus group --origin URL --group ID --key-file HOST --mode chat|connect
 locus connect --name NAME [--origin URL --server-key PIN]
 locus resume --name NAME [--origin URL --server-key PIN]
 locus pair --name NAME [--origin http://localhost:PORT]
@@ -85,7 +87,7 @@ async fn main() -> io::Result<()> {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
         }
-        "" | "connect" | "resume" | "pair" | "audit" | "devices" | "card" | "approve-join" => {
+        "group" | "" | "connect" | "resume" | "pair" | "audit" | "devices" | "card" | "approve-join" => {
             String::new()
         }
         _ => return Err(usage()),
@@ -106,6 +108,7 @@ async fn main() -> io::Result<()> {
         let allowed = matches!(flag, "--data" | "--key-file")
             || flag == "--destination" && command != "pair"
             || match command {
+                "group" => matches!(flag, "--origin" | "--group" | "--mode"),
                 "" => matches!(flag, "--server-key" | "--user" | "--url"),
                 "connect" | "resume" => matches!(flag, "--origin" | "--server-key" | "--name"),
                 "pair" => matches!(flag, "--origin" | "--name"),
@@ -124,6 +127,9 @@ async fn main() -> io::Result<()> {
     }
     let get = |name: &str| options.get(OsStr::new(name)).filter(|v| !v.is_empty());
     let text = |name: &str| get(name).and_then(|v| v.to_str()).ok_or_else(usage);
+    if command == "group" {
+        return group_host::run(text("--origin")?, text("--group")?, Path::new(get("--key-file").ok_or_else(usage)?), text("--mode")?).await.map_err(io::Error::other);
+    }
     let flag = if matches!(command, "pair" | "connect" | "resume") {
         "--name"
     } else {
