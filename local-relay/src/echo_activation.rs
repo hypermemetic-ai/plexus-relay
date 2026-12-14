@@ -50,6 +50,12 @@ pub(crate) fn with_desktop(
             }
         });
     }
+    use crate::desktop::transfer;
+    transfer::serve(
+        transfer::Transfer::new(context.clone()),
+        &mut server,
+        transfer::Transfer::NAMESPACE,
+    );
     use crate::desktop::turn;
     turn::serve(
         turn::Turn::new(context.clone()),

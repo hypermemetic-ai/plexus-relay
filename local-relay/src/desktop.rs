@@ -172,7 +172,107 @@ pub mod turn {
     }
 }
 
+// Each slot holds one item selected by the local owner. The RFB parser
+// continues rejecting all clipboard and file extension frames.
+#[derive(Default)]
+pub(crate) struct Shares(Arc<std::sync::Mutex<[Option<(tokio::time::Instant, String)>; 2]>>);
+
+impl Shares {
+    pub(crate) fn give(&self, kind: &str, data: String) -> bool {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        if data.len() > 90000 {
+            return false;
+        }
+        let Ok(raw) = STANDARD.decode(&data) else {
+            return false;
+        };
+        if raw.is_empty() || raw.len() > 65536 {
+            return false;
+        }
+        let index = match kind {
+            "clipboard" if std::str::from_utf8(&raw).is_ok() => 0,
+            "file" => 1,
+            _ => return false,
+        };
+        let Ok(mut items) = self.0.lock() else {
+            return false;
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        items[index] = Some((deadline, data));
+        let slots = Arc::downgrade(&self.0);
+        tokio::spawn(async move {
+            sleep_until(deadline).await;
+            if let Some(slots) = slots.upgrade()
+                && let Ok(mut current) = slots.lock()
+                && current[index]
+                    .as_ref()
+                    .is_some_and(|(expiry, _)| *expiry <= deadline)
+            {
+                current[index] = None;
+            }
+        });
+        true
+    }
+    fn read(&self, kind: &str, take: bool) -> Option<String> {
+        let index = match kind {
+            "clipboard" => 0,
+            "file" => 1,
+            _ => return None,
+        };
+        let mut items = self.0.lock().ok()?;
+        let entry = &mut items[index];
+        if entry.as_ref()?.0 <= tokio::time::Instant::now() {
+            *entry = None;
+            return None;
+        }
+        if take {
+            Some(entry.take()?.1)
+        } else {
+            Some(String::new())
+        }
+    }
+}
+
+#[plexus::activation]
+pub mod transfer {
+    use super::*;
+    pub struct Transfer {
+        context: Option<Context>,
+    }
+    impl Transfer {
+        pub(crate) fn new(context: Option<Context>) -> Self {
+            Self { context }
+        }
+        pub fn available(&self) -> Vec<String> {
+            ["clipboard", "file"]
+                .into_iter()
+                .filter(|kind| self.read(kind, false).is_some())
+                .map(String::from)
+                .collect()
+        }
+        pub fn receive(&self, kind: String) -> Option<String> {
+            self.read(&kind, true)
+        }
+    }
+    impl Transfer {
+        fn read(&self, kind: &str, take: bool) -> Option<String> {
+            let ctx = self.context.as_ref()?;
+            let held = ctx.group.desktop.grant.borrow();
+            let grant = held.as_ref()?;
+            let writable = crate::device_access::writable(&ctx.group, &ctx.principal)?;
+            if (grant.control && !writable)
+                || !grant.permits(&ctx.principal, false)
+                || !matches!(ctx.closed.has_changed(), Ok(false))
+            {
+                return None;
+            }
+            grant.shares.read(kind, take)
+        }
+    }
+}
+
 pub(crate) struct Grant {
+    pub shares: Shares,
     pub principal: String,
     pub control: bool,
     // Only a local owner can issue a standing desktop management grant.
@@ -716,6 +816,19 @@ mod tests {
                 .accept(b"RFB 003.008\n\x01\x00", true)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn transfer_is_single_use_and_independent() {
+        let shares = Shares::default();
+        assert!(!shares.give("clipboard", "/w==".into()));
+        assert!(shares.give("file", "/w==".into()));
+        assert!(shares.read("clipboard", true).is_none());
+        assert!(shares.give("clipboard", "YWJj".into()));
+        assert_eq!(shares.read("file", true).as_deref(), Some("/w=="));
+        assert!(shares.read("file", true).is_none());
+        shares.0.lock().unwrap()[0].as_mut().unwrap().0 = tokio::time::Instant::now();
+        assert!(shares.read("clipboard", true).is_none());
     }
 
     #[test]

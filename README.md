@@ -257,3 +257,16 @@ For forced relay, put the following in the host data directory as `desktop-ice.j
 Set up the [coturn REST authentication mechanism](https://github.com/coturn/coturn/blob/master/README.turnserver) with a dedicated random shared secret. Store that same secret (at least 32 characters) in `turn.secret` beside the JSON, readable only by the host account (0600). Trust each issuing host as a credential issuer. Keep clocks synchronized and rotate the secret if an issuer is compromised.
 
 The generated turn client requests a new credential through the paired channel before opening a desktop. Each end gets a separate five-minute username. Expiration bounds new allocations. The desktop grant and the authenticated channel still control active sessions. Static host passwords stay private. Migrate a static relay-only configuration to REST before using this browser. Without ICE configuration both sides retain the existing direct path.
+
+### One item at a time
+
+The local computer owner can give the current desktop grantee one clipboard item or file. View, control and standing access each start with both transfer slots empty. Check the exact public key with `menger-pair devices`, then supply the selected bytes on standard input.
+
+```sh
+menger-pair share KEY clipboard < selected-text.txt
+menger-pair share KEY file < selected-document
+```
+
+For a separate connection insert `--connection ID` after `share`. With the standalone CLI use `relay share KEY --mode file` and the same owner flags as the desktop command. In the browser open Desktop and choose Copy shared text or Download shared file. Files download as shared-item.bin. Each item is limited to 64 KiB and expires after two minutes. A new item replaces the previous one of the same kind. Removing or changing a grant clears pending items. The browser needs clipboard permission to copy text. The service consumes an item on receipt even if a local save fails.
+
+This is host-to-browser only. No remote path selection, automatic clipboard synchronization, or client-to-host upload is enabled.

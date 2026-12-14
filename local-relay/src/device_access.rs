@@ -77,6 +77,23 @@ pub mod devices {
             Ok(())
         }
 
+        /// Explicitly hand one item to the current desktop grantee.
+        pub fn share(&self, device: String, kind: String, data: String) -> Result<(), DeviceError> {
+            let principal = self.principal(&device)?;
+            let held = self.group.desktop.grant.borrow();
+            let grant = held
+                .as_ref()
+                .filter(|g| g.permits(&principal, false))
+                .ok_or(DeviceError::UnknownDevice)?;
+            if writable(&self.group, &principal).is_none() {
+                return Err(DeviceError::UnknownDevice);
+            }
+            if !grant.shares.give(&kind, data) {
+                return Err(DeviceError::InvalidMode);
+            }
+            Ok(())
+        }
+
         /// The host has one shared screen. Granting another key ends the previous grant.
         pub fn desktop(&self, device: String, mode: String) -> Result<String, DeviceError> {
             use crate::desktop::Grant;
@@ -111,6 +128,7 @@ pub mod devices {
                     }
                     "view" | "control" | "admin" => {
                         *current = Some(Grant {
+                            shares: Default::default(),
                             principal,
                             control: mode != "view",
                             until: (mode != "admin").then(|| {
@@ -333,7 +351,7 @@ mod tests {
                 .get(),
             "[]"
         );
-        for method in ["audit", "list", "watch-only", "desktop", "remove"] {
+        for method in ["share", "audit", "list", "watch-only", "desktop", "remove"] {
             let error = conn
                 .call(&format!("devices.{method}"), serde_json::json!({}))
                 .await

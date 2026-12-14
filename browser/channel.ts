@@ -282,6 +282,10 @@ export async function openLocal(
         const routes = await client.issue();
         return { iceServers: routes.servers, iceTransportPolicy: routes.relayOnly ? "relay" : "all" };
       },
+      async transfers() {
+        const { TransferClient } = await import("./transfer.plexus.ts");
+        return new TransferClient(connection).bind();
+      },
       async desktop() {
         const { DesktopClient } = await import("./desktop.plexus.ts");
         return new DesktopClient(connection).bind();

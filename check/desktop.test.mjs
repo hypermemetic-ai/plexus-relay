@@ -61,9 +61,22 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
   const set = mode => owner("desktop", id, "--mode", mode);
   const access = () => page.evaluate(async () => (await session.desktop()).access());
   assert.deepEqual(await access(), {device:id,permission:"off"});
+  const share = (kind,value) => {
+    const child=promisify(execFile)(relay,["share",id,"--mode",kind,"--data",dir,"--key-file",join(dir,"local.key")]);
+    child.child.stdin.end(value);
+    return child;
+  };
+  const receive=kind=>page.evaluate(async kind=>(await session.transfers()).receive(kind),kind);
+  await assert.rejects(share("clipboard","off"));
   const routes = () => page.evaluate(()=>session.routes());
   await assert.rejects(routes(),/denied/i);
   await set("admin");
+  assert.ok(!await receive("file") && !await receive("clipboard"));
+  await share("clipboard","a selected item");
+  assert.ok(!await receive("file"));
+  assert.equal(Buffer.from(await receive("clipboard"),"base64").toString(),"a selected item");
+  assert.ok(!await receive("clipboard"));
+  await share("file","discard when revoked");
   const rtc = await routes();
   if (route === "relay") {
     assert.equal(rtc.iceTransportPolicy,"relay");
@@ -180,6 +193,7 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
   await assert.rejects(open("control"), /denied/i);
   assert.equal(sockets.length,0);
   await set("control");
+  assert.ok(!await receive("file"));
   if (route === "direct") {
     // Substitute the fingerprint after MLS delivers the answer. DTLS must
     // refuse the association before the desktop provider gets a connection.

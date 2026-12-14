@@ -21,6 +21,7 @@ relay join SESSION [--after OFFSET] [--destination NAME]
 relay approve-join [--data DIR]
 relay devices | audit [--destination NAME]
 relay watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
+relay share DEVICE --mode clipboard|file < input
 relay desktop [DEVICE] [--mode off|view|control|admin] [--destination NAME]
 All commands accept --data DIR and --key-file FILE.";
 
@@ -68,7 +69,7 @@ async fn main() -> io::Result<()> {
         {
             String::new()
         }
-        "run" | "join" | "watch-only" | "allow-input" | "remove" | "desktop" => {
+        "share" | "run" | "join" | "watch-only" | "allow-input" | "remove" | "desktop" => {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
         }
@@ -94,7 +95,7 @@ async fn main() -> io::Result<()> {
                 "" => matches!(flag, "--server-key" | "--user" | "--url"),
                 "pair" => matches!(flag, "--origin" | "--name"),
                 "run" => flag == "--cwd",
-                "desktop" => flag == "--mode",
+                "share" | "desktop" => flag == "--mode",
                 "join" => flag == "--after",
                 _ => false,
             };
@@ -158,6 +159,23 @@ async fn main() -> io::Result<()> {
                     .transpose()?
                     .or((command == "run").then_some(0));
                 return terminal_cli::join(&client, &id, after).await;
+            }
+            "share" => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                use std::io::Read;
+                let kind = text("--mode")?;
+                if !matches!(kind, "clipboard" | "file") {
+                    return Err(usage());
+                }
+                let mut data = Vec::new();
+                io::stdin().take(65537).read_to_end(&mut data)?;
+                if data.is_empty() || data.len() > 65536 {
+                    return Err(io::Error::other("Share 1 to 65536 bytes"));
+                }
+                Devices::client(conn)
+                    .share(subject, kind.into(), STANDARD.encode(data))
+                    .await
+                    .map_err(io::Error::other)?;
             }
             "audit" => {
                 for entry in Devices::client(conn)
