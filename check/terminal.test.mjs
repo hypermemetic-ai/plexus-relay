@@ -154,6 +154,7 @@ test("a late paired page sees the terminal's screen and follows the same output 
       })();
       consume.catch(() => {});
     });
+    if (process.env.RELAY_CHECK_SYNC_DIR) t.diagnostic("MARK start " + process.hrtime.bigint());
     terminal.type("flood");
     await m.page.waitForFunction(() => seen.includes("F:0:"));
     // Each batch releases another burst at the PTY. Both client input and
@@ -168,6 +169,7 @@ test("a late paired page sees the terminal's screen and follows the same output 
       }
     });
     await m.page.waitForFunction(() => /FLOOD-DONE:\d+\r?\n/.test(seen), null, {timeout:60000});
+    if (process.env.RELAY_CHECK_SYNC_DIR) t.diagnostic("MARK liveEnd " + process.hrtime.bigint());
     terminal.type("exit");
     const seen = await m.page.evaluate(async () => { await consume; return seen; });
     const count = Number(seen.match(/FLOOD-DONE:(\d+)/)[1]);
@@ -181,6 +183,7 @@ test("a late paired page sees the terminal's screen and follows the same output 
     assert.equal(terminal.output().slice(terminal.output().indexOf("F:0:")), seen);
 
     // A reconnect can also resume strictly after the saved screen offset.
+    if (process.env.RELAY_CHECK_SYNC_DIR) t.diagnostic("MARK replayBegin " + process.hrtime.bigint());
     const replay = await m.page.evaluate(async offset => {
       let text = "";
       const decoder = new TextDecoder();
@@ -191,6 +194,7 @@ test("a late paired page sees the terminal's screen and follows the same output 
       }
       return text;
     },first.offset);
+    if (process.env.RELAY_CHECK_SYNC_DIR) t.diagnostic("MARK replayEnd " + process.hrtime.bigint());
     assert.equal(replay,seen);
 });
 

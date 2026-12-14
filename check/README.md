@@ -101,6 +101,10 @@ TMPDIR="$PWD/target" node --test check/channel-performance.test.mjs
 
 The final channel and terminal regression files passed all seven and both tests respectively. The unmodified replay-injection test hit SQLite's writer lock once while installing its fixture trigger during a parallel run. It subsequently passed five isolated runs and the complete channel check. Both mixed-version pairings also passed the terminal access and removal check. The browser build applies the credit hook to its own copy of the pinned TypeScript runtime. A future upstream per-stream credit option could replace that patch. These results used the existing locus and Rust Plexus implementations.
 
+### Replaying the WAL profile on Linux
+
+After `./check/run.sh` builds the browser and binaries, run `node check/profile-terminal.mjs`. This compiles the RELAY-12 timing wrapper with `cc` in a temporary directory under `target`. It runs the original paired PTY assertions and prints three JSON records. Compare `total` for the whole interval including the transition to replay. Each role reports the number of real syncs and the sum of their durations in milliseconds. Service and local timings may overlap.
+
 ### Commands for this measurement
 
 Run from `simple-relay/`. The `target/` profile scripts were disposable instrumented copies of the test and its fixture. The acceptance and regression tests in `check/` run directly from the checkout.
