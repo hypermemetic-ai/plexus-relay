@@ -138,6 +138,8 @@ impl Desktop {
                 return Ok(());
             }
         }
+        #[cfg(target_os = "macos")]
+        let key = physical_key(key)?;
         match (down, self.held.iter().position(|&k| k == key)) {
             (true, None) => {
                 ensure!(self.held.len() < 64, "too many held keys");
@@ -203,6 +205,44 @@ impl Drop for Desktop {
                 let _ = input.key(key, Direction::Release);
             }
         }
+    }
+}
+
+// Enigo's Unicode key lookup calls Carbon TIS on the capture worker,
+// which traps off the main thread. Use physical ANSI positions for ASCII
+// key edges, including releases on Drop. Shift arrives as a separate key.
+// The OS applies its active layout to these positions.
+#[cfg(target_os = "macos")]
+fn physical_key(key: Key) -> Result<Key> {
+    let Key::Unicode(c) = key else { return Ok(key) };
+    // Indexed by Quartz virtual keycode. Spaces mark non-printable slots.
+    const SHIFTED: &str = r#"                  !@#$^%+(&_*)}  {     " :|<?  >  ~"#;
+    const KEYS: &str = r#"asdfhgzxcv bqweryt123465=97-80]ou[ip lj'k;\,/nm.  `"#;
+    let index = KEYS
+        .find(c)
+        .or_else(|| SHIFTED.find(c))
+        .filter(|_| c != ' ')
+        .context("unsupported physical key")?;
+    Ok(Key::Other(index as u32))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn printable_ascii_avoids_layout_queries() {
+    for sym in 0x21..=0x7e {
+        assert!(
+            matches!(physical_key(keysym(sym).unwrap()), Ok(Key::Other(_))),
+            "{sym}"
+        );
+    }
+    for (c, code) in [
+        ('k', 0x28),
+        ('!', 0x12),
+        ('y', 0x10),
+        ('~', 0x32),
+        ('?', 0x2c),
+    ] {
+        assert_eq!(physical_key(Key::Unicode(c)).unwrap(), Key::Other(code));
     }
 }
 

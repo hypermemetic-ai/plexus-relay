@@ -1,4 +1,4 @@
-// Provider snapshots from simple-relay c4bddec. Run only on fresh hosted CI desktops.
+// Provider snapshots from RELAY-30. Run only on fresh hosted CI desktops.
 #[cfg(target_os = "linux")]
 #[path = "x11.rs"]
 mod platform;
