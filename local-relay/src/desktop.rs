@@ -548,6 +548,9 @@ impl Source {
             "RELAY_DESKTOP_LOCAL_CURSOR",
             if control && video.is_some() { "1" } else { "0" },
         );
+        if video.is_some() {
+            cmd.env("RELAY_DESKTOP_VIDEO", "vp8/1");
+        }
         if !control {
             cmd.args(["-AcceptKeyEvents=0", "-AcceptPointerEvents=0"]);
         }
