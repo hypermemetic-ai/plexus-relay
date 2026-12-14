@@ -13,8 +13,8 @@ export async function openDesktop(target, { mode, exchange, signal, rtc = {}, na
   const video = native ? document.createElement("video") : null;
   const live = await openDataChannel({
     label: native ? "desktop-input/1" : "rfb", rtc, signal, timeout: 80000,
-    // Give the receiver room for short decode and packet timing variations.
-    videoBufferMs: 30,
+    // Let the receiver choose the minimum safe delay for interactive input.
+    videoBufferMs: 0,
     onVideo: native ? track => { video.srcObject = new MediaStream([track]); void video.play().catch(() => {}); } : undefined,
     async exchange(sdp, ended) {
       const answer = await exchange({ request, mode, sdp }, ended);
@@ -163,7 +163,14 @@ function bindInput(video, channel, signal) {
   video.style.objectPosition = "50% 50%";
   video.style.cursor = "default";
   let buttons = 0, x = 0, y = 0, hover;
-  const point = mask => send(Uint8Array.of(5,mask,x >> 8,x,y >> 8,y));
+  // Preserve sub-pixel position when an interactive stream is downscaled.
+  // Only switch formats once the authenticated host advertises support.
+  let normalized = false;
+  channel.binaryType = "arraybuffer";
+  channel.addEventListener("message", ({data}) => {
+    if (data.byteLength === 9 && new TextDecoder().decode(data) === "pointer/1") normalized = true;
+  }, {signal});
+  const point = mask => send(Uint8Array.of(normalized ? 0x85 : 5,mask,x >> 8,x,y >> 8,y));
   function move(event) {
     const {left,top,width,height} = video.getBoundingClientRect();
     const w = video.videoWidth, h = video.videoHeight;
@@ -172,8 +179,11 @@ function bindInput(video, channel, signal) {
     const px = (event.clientX - left - (width - w * scale) / 2) / scale;
     const py = (event.clientY - top - (height - h * scale) / 2) / scale;
     if (!buttons && (px < 0 || px >= w || py < 0 || py >= h)) return false;
-    x = Math.min(w-1, Math.max(0, Math.floor(px)));
-    y = Math.min(h-1, Math.max(0, Math.floor(py)));
+    const units = (coord,size) => normalized
+      ? Math.min(65535, Math.max(0, Math.floor(coord * 65536 / size)))
+      : Math.min(size-1, Math.max(0, Math.floor(coord)));
+    x = units(px,w);
+    y = units(py,h);
     return true;
   }
   function realign() {

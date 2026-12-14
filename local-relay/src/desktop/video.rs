@@ -23,9 +23,12 @@ impl Screen {
         [3, incremental as u8, 0, 0, 0, 0, a, b, c, d]
     }
 
-    async fn open(socket: &mut UnixStream, local_cursor: bool) -> anyhow::Result<Self> {
+    async fn open(socket: &mut UnixStream, local_cursor: bool) -> anyhow::Result<Option<Self>> {
         let mut version = [0; 12];
         socket.read_exact(&mut version).await?;
+        if &version == b"VP8 001.000\n" {
+            return Ok(None);
+        }
         ensure!(&version == b"RFB 003.008\n");
         socket.write_all(&version).await?;
         let mut security = vec![0; socket.read_u8().await? as usize];
@@ -66,7 +69,7 @@ impl Screen {
             changed: Notify::new(),
         };
         socket.write_all(&screen.request(false)).await?;
-        Ok(screen)
+        Ok(Some(screen))
     }
 
     async fn update(&self, reader: &mut OwnedReadHalf, buf: &mut Vec<u8>) -> anyhow::Result<()> {
@@ -322,6 +325,58 @@ fn valid_input(data: &[u8], control: bool) -> bool {
     control && matches!(data, [4, 0..=1, 0, 0, _, _, _, _] | [5, _, _, _, _, _])
 }
 
+// A native provider can compress the selected stream before crossing the
+// private socket. The same encrypted track, input validation and lease apply.
+async fn encoded(
+    dc: Channel,
+    socket: UnixStream,
+    control: bool,
+    mut track: Video,
+) -> anyhow::Result<()> {
+    let (mut reader, mut writer) = socket.into_split();
+    let Channel {
+        mut receive,
+        mut send,
+        ..
+    } = dc;
+    // Only the fast provider understands a normalized pointer. Older browsers
+    // keep sending coordinates in the transmitted picture's pixel space.
+    if control {
+        send.send(Bytes::from_static(b"pointer/1")).await?;
+    }
+    let frames = async {
+        loop {
+            let len = reader.read_u32().await? as usize;
+            ensure!(len > 0 && len <= 16 * 1024 * 1024);
+            let mut data = vec![0; len];
+            reader.read_exact(&mut data).await?;
+            track.write(data.into(), Instant::now()).await?;
+        }
+    };
+    let input = async {
+        while let Some(packet) = receive.next().await {
+            let data = packet?;
+            ensure!(provider_input(&data, control), "invalid desktop input");
+            timeout(Duration::from_secs(5), writer.write_all(&data)).await??;
+        }
+        Ok(())
+    };
+    tokio::select! { r=frames=>r, r=input=>r }
+}
+
+fn provider_input(data: &[u8], control: bool) -> bool {
+    valid_input(data, control) || (control && matches!(data, [0x85, _, _, _, _, _]))
+}
+
+#[test]
+fn normalized_pointer_is_control_only_and_never_sent_to_rfb() {
+    let packet = [0x85, 1, 255, 255, 0, 0];
+    assert!(provider_input(&packet, true));
+    assert!(!valid_input(&packet, true));
+    assert!(!provider_input(&packet, false));
+    assert!(!provider_input(&packet[..5], true));
+}
+
 pub(super) async fn run(
     dc: Channel,
     mut socket: UnixStream,
@@ -330,7 +385,11 @@ pub(super) async fn run(
 ) -> anyhow::Result<()> {
     // Wayland can wait for local approval after accepting the RFB socket.
     // Leave room for negotiation and the first frame in the browser’s 80s budget.
-    let screen = timeout(Duration::from_secs(60), Screen::open(&mut socket, control)).await??;
+    let Some(screen) =
+        timeout(Duration::from_secs(60), Screen::open(&mut socket, control)).await??
+    else {
+        return encoded(dc, socket, control, track).await;
+    };
     let measure = std::env::var("RELAY_DESKTOP_STATS").as_deref() == Ok("1");
     let (mut reader, writer) = socket.into_split();
     let writer = Mutex::new(writer);
