@@ -11,6 +11,7 @@ use tokio::{
 struct Screen {
     width: u16,
     height: u16,
+    local_cursor: bool,
     pixels: Mutex<Vec<u8>>,
     changed: Notify,
 }
@@ -22,7 +23,7 @@ impl Screen {
         [3, incremental as u8, 0, 0, 0, 0, a, b, c, d]
     }
 
-    async fn open(socket: &mut UnixStream) -> anyhow::Result<Self> {
+    async fn open(socket: &mut UnixStream, local_cursor: bool) -> anyhow::Result<Self> {
         let mut version = [0; 12];
         socket.read_exact(&mut version).await?;
         ensure!(&version == b"RFB 003.008\n");
@@ -42,16 +43,25 @@ impl Screen {
         let len = socket.read_u32().await? as usize;
         ensure!(len <= 65536);
         socket.read_exact(&mut vec![0; len]).await?;
-        // BGRX, true colour. Raw rectangles only, including cursor pixels.
+        // BGRX, true colour. Viewers need the pointer baked into video.
         socket
             .write_all(&[
                 0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
             ])
             .await?;
-        socket.write_all(&[2, 0, 0, 1, 0, 0, 0, 0]).await?;
+        // During control, ask for a separate cursor (RFC 6143 section 7.8.1)
+        // so the video does not trail the browser's local pointer.
+        if local_cursor {
+            socket
+                .write_all(&[2, 0, 0, 2, 0, 0, 0, 0, 255, 255, 255, 17])
+                .await?;
+        } else {
+            socket.write_all(&[2, 0, 0, 1, 0, 0, 0, 0]).await?;
+        }
         let screen = Self {
             width,
             height,
+            local_cursor,
             pixels: Mutex::new(vec![0; count * 4]),
             changed: Notify::new(),
         };
@@ -79,13 +89,24 @@ impl Screen {
         let stride = self.width as usize * 4;
         // A snapshot must never contain half of a multi-rectangle update.
         let mut pixels = self.pixels.lock().await;
+        let mut changed = false;
         for _ in 0..rects {
             let x = reader.read_u16().await? as usize;
             let y = reader.read_u16().await? as usize;
             let w = reader.read_u16().await? as usize;
             let h = reader.read_u16().await? as usize;
+            let encoding = reader.read_i32().await?;
+            if self.local_cursor && encoding == -239 {
+                // Cursor pixels plus one mask bit per pixel, padded per row.
+                // x/y are the hotspot, not a screen destination.
+                ensure!(w <= 512 && h <= 512);
+                buf.resize((w * 4 + w.div_ceil(8)) * h, 0);
+                reader.read_exact(buf).await?;
+                continue;
+            }
+            changed = true;
             ensure!(
-                reader.read_i32().await? == 0
+                encoding == 0
                     && w > 0
                     && h > 0
                     && x + w <= self.width as usize
@@ -104,7 +125,7 @@ impl Screen {
                 pixels[at..at + row.len()].copy_from_slice(row);
             }
         }
-        if rects > 0 {
+        if changed {
             self.changed.notify_one();
         }
         Ok(())
@@ -307,7 +328,7 @@ pub(super) async fn run(
     control: bool,
     track: Video,
 ) -> anyhow::Result<()> {
-    let screen = timeout(Duration::from_secs(5), Screen::open(&mut socket)).await??;
+    let screen = timeout(Duration::from_secs(5), Screen::open(&mut socket, control)).await??;
     let measure = std::env::var("RELAY_DESKTOP_STATS").as_deref() == Ok("1");
     let (mut reader, writer) = socket.into_split();
     let writer = Mutex::new(writer);

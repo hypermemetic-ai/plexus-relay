@@ -322,6 +322,10 @@ impl Source {
             .args(["-SecurityTypes", "None", "-AlwaysShared"])
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
+        cmd.env(
+            "RELAY_DESKTOP_LOCAL_CURSOR",
+            if control && video.is_some() { "1" } else { "0" },
+        );
         if !control {
             cmd.args(["-AcceptKeyEvents=0", "-AcceptPointerEvents=0"]);
         }

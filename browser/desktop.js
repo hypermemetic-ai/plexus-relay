@@ -157,7 +157,12 @@ function bindInput(video, channel, signal) {
   };
   keyboard.grab();
   signal.addEventListener("abort", () => keyboard.ungrab(), {once:true});
-  let buttons = 0, x = 0, y = 0;
+  // Keep the visible local hotspot in the same coordinate space as the
+  // centered video, even when the Stats panel changes the available height.
+  video.style.objectFit = "contain";
+  video.style.objectPosition = "50% 50%";
+  video.style.cursor = "default";
+  let buttons = 0, x = 0, y = 0, hover;
   const point = mask => send(Uint8Array.of(5,mask,x >> 8,x,y >> 8,y));
   function move(event) {
     const {left,top,width,height} = video.getBoundingClientRect();
@@ -171,9 +176,22 @@ function bindInput(video, channel, signal) {
     y = Math.min(h-1, Math.max(0, Math.floor(py)));
     return true;
   }
+  function realign() {
+    if (!hover || buttons || document.elementFromPoint(hover.clientX, hover.clientY) !== video) return;
+    if (move(hover)) point(0);
+  }
+  const observer = new ResizeObserver(realign);
+  observer.observe(video);
+  video.addEventListener("resize", realign, {signal});
+  signal.addEventListener("abort", () => observer.disconnect(), {once:true});
+  video.addEventListener("pointerleave", () => { hover = undefined; }, {signal});
   for (const name of ["pointerdown","pointermove","pointerup"]) {
     video.addEventListener(name, event => {
-      if (!event.isPrimary || !move(event)) return;
+      if (!event.isPrimary) return;
+      // A drag that began outside the picture must never initiate a press.
+      if (!buttons && name !== "pointerdown" && event.buttons) return;
+      hover = event.pointerType === "mouse" ? {clientX:event.clientX, clientY:event.clientY} : undefined;
+      if (!move(event)) return;
       if (name === "pointerdown") {
         video.focus();
         video.setPointerCapture(event.pointerId);
@@ -184,7 +202,8 @@ function bindInput(video, channel, signal) {
   }
   function release() { if (buttons) point(buttons = 0); }
   video.addEventListener("lostpointercapture", release, {signal});
-  window.addEventListener("blur", release, {signal});
+  video.addEventListener("pointercancel", release, {signal});
+  window.addEventListener("blur", () => { hover = undefined; release(); }, {signal});
   video.addEventListener("contextmenu", event => event.preventDefault(), {signal});
   video.addEventListener("wheel", event => {
     event.preventDefault();

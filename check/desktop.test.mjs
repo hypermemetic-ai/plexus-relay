@@ -96,6 +96,7 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
       Buffer.alloc(edge*edge*4, Buffer.from([red,red,red,0]))]);
   };
   const sockets = [];
+  const separateCursor = [];
   const server = createServer(socket => {
     sockets.push(socket);
     socket.on("error", () => {});
@@ -115,8 +116,19 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
         assert.ok(n, "unexpected RFB request");
         if (pending.length < n) return;
         if (handshake.length) socket.write(Buffer.from(handshake.shift()[1]));
-        else if (type === 3 && !sent) {
+        else if (type === 2 && native) {
+          const encodings = Array.from({length:pending.readUInt16BE(2)},(_,i)=>pending.readInt32BE(4+i*4));
+          separateCursor.push(encodings.includes(-239));
+        } else if (type === 3 && !sent) {
           sent = true;
+          if (native && separateCursor.at(-1)) {
+            // 9 columns require two mask bytes per row. The next update
+            // must decode normally without treating cursor data as pixels.
+            socket.write(Buffer.concat([
+              Buffer.from([0,0,0,1, 0,2,0,1,0,9,0,3, 255,255,255,17]),
+              Buffer.alloc(9*3*4 + 2*3,255),
+            ]));
+          }
           socket.write(pixel(255));
         } else if (type === 4 && pending[1]) {
           const key = String.fromCodePoint(pending.readUInt32BE(4));
@@ -174,6 +186,7 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
     assert.equal(sockets.length, 0);
   }
   await open("control");
+  if (native) assert.deepEqual(separateCursor,[true]);
   await verifyRoute();
   const rows = entries(f.dir, "laptop");
   assert.equal(new Set(rows.map(row => row.direction)).size, 2);
@@ -245,6 +258,7 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
   assert.equal(await page.evaluate(async () => (await session.echo.say("still here")).text), "still here");
   await assert.rejects(open("control"), /denied/i);
   await open("view");
+  if (native) assert.deepEqual(separateCursor,[true,false]);
   const log = await readFile(join(dir, "daemon.log"), "utf8");
   for (const path of native ? ["vp8_encode","video_send","input_write"] : ["screen_enqueue", "rfb_write"]) {
     const line = log.split("\n").find(l => l.startsWith("desktop_stats path=" + path));
