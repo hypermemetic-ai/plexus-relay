@@ -307,7 +307,9 @@ pub(super) async fn run(
     control: bool,
     track: Video,
 ) -> anyhow::Result<()> {
-    let screen = timeout(Duration::from_secs(5), Screen::open(&mut socket)).await??;
+    // Wayland can wait for local approval after accepting the RFB socket.
+    // Leave room for negotiation and the first frame in the browser’s 80s budget.
+    let screen = timeout(Duration::from_secs(60), Screen::open(&mut socket)).await??;
     let measure = std::env::var("RELAY_DESKTOP_STATS").as_deref() == Ok("1");
     let (mut reader, writer) = socket.into_split();
     let writer = Mutex::new(writer);

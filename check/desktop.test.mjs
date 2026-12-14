@@ -114,8 +114,14 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
           : ({0:20,3:10,4:8,5:6})[type]);
         assert.ok(n, "unexpected RFB request");
         if (pending.length < n) return;
-        if (handshake.length) socket.write(Buffer.from(handshake.shift()[1]));
-        else if (type === 3 && !sent) {
+        if (handshake.length) {
+          const reply = Buffer.from(handshake.shift()[1]);
+          // Wayland can pause before ServerInit while the user approves.
+          // Delay the first control session beyond the old five-second limit.
+          if (native && route === "direct" && sockets.length === 1 && !handshake.length) {
+            setTimeout(() => socket.write(reply), 6000);
+          } else socket.write(reply);
+        } else if (type === 3 && !sent) {
           sent = true;
           socket.write(pixel(255));
         } else if (type === 4 && pending[1]) {
