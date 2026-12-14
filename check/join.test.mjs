@@ -264,3 +264,39 @@ test("a first pairing confirmed at the machine: the same fingerprint, added only
   await d.page.evaluate(() => device.send("confirmed"));
   assert.equal((await take(d.page, 1))[0].text, "confirmed");
 });
+
+test("named local approvals register separate passkeys and survive removal of the first device", {timeout:90000}, async t => {
+  const f = await fixture(t);
+  const name = "workstation";
+  const token = await f.local(name);
+  const dir = f.localDir(name);
+  const a = await f.device(name);
+  await deadline(a.page.evaluate(token => device.pair(token, undefined, undefined, "Desk"), token), "named first pairing");
+  const card = await f.card(name);
+  const {stdout} = await run(join(bin, "relay"), ["approve-join", "--data", dir]);
+  const grant = JSON.parse(stdout);
+  assert.equal(grant.card, card);
+  assert.equal(decode(grant.secret).length, 32);
+  assert.ok(grant.expires > Date.now() / 1000);
+  const b = await f.device(name);
+  await deadline(b.page.evaluate(({card, secret}) => device.join(card, undefined, {name:"Phone", secret}), grant),
+    "new passkey without original");
+  assert.deepEqual(await b.page.evaluate(() => ceremonies), {create:1, get:0});
+  assert.equal(await b.page.evaluate(() => device.card()), card);
+  const [first, second] = await Promise.all([a,b].map(d => deadline(d.page.evaluate(async () => {
+    window.session = await device.connect();
+    return (await session.echo.say("who")).caller;
+  }), "device identity")));
+  assert.notEqual(first, second);
+  assert.deepEqual(await devices(f,name), [first + "\tDesk", second + "\tPhone"].sort());
+  await run(join(bin, "relay"), ["remove", "Desk", "--data", dir, "--key-file", join(dir, "local.key")]);
+  assert.deepEqual(await devices(f,name), [second + "\tPhone"]);
+  assert.equal((await b.page.evaluate(() => session.echo.say("still here"))).caller, second);
+  const c = await f.device(name);
+  await sharePasskey(a,c);
+  const attempt = c.page.evaluate(card => device.join(card, AbortSignal.timeout(3500)).then(
+    () => "joined", () => "rejected"), card);
+  await awaitEntry(f,name,0,"RLJ1");
+  assert.equal(await attempt, "rejected");
+  assert.deepEqual(await devices(f,name), [second + "\tPhone"]);
+});

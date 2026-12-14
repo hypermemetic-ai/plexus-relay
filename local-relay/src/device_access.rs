@@ -31,7 +31,8 @@ pub mod devices {
         /// Paired device identifiers for this destination.
         pub fn list(&self) -> Result<Vec<String>, DeviceError> {
             let listed = self.group.read(|db| {
-                let mut stmt = db.prepare("SELECT principal FROM devices ORDER BY principal")?;
+                let mut stmt = db.prepare("SELECT CASE WHEN p.name IS NULL THEN d.principal ELSE d.principal || char(9) || p.name END
+                    FROM devices d LEFT JOIN device_passkeys p USING(principal) ORDER BY d.principal")?;
                 stmt.query_map([], |r| r.get::<_, String>(0))?.collect()
             });
             listed.unwrap_or(Ok(Vec::new())).map_err(failed)
@@ -152,6 +153,18 @@ pub mod devices {
                 keep.transaction()
                     .execute("DELETE FROM devices WHERE principal=?1", [&principal])
                     .map_err(storage)?;
+                keep.transaction()
+                    .execute(
+                        "DELETE FROM device_passkeys WHERE principal=?1",
+                        [&principal],
+                    )
+                    .map_err(storage)?;
+                keep.transaction()
+                    .execute("INSERT OR IGNORE INTO local_approval_only VALUES(1)", [])
+                    .map_err(storage)?;
+                keep.transaction()
+                    .execute("DELETE FROM join_approval", [])
+                    .map_err(storage)?;
                 Ok(true)
             });
             match removed {
@@ -175,6 +188,23 @@ pub mod devices {
         /// A device as `relay devices` names it, or as an earlier build did
         /// (`mls:<base64url identity>`), as the key it is kept under.
         fn principal(&self, device: &str) -> Result<String, DeviceError> {
+            let device = device.split_once('\t').map_or(device, |(key, _)| key);
+            if !device.starts_with("key:") && !device.starts_with("mls:") {
+                return self
+                    .group
+                    .read(|db| {
+                        db.query_row(
+                            "SELECT min(principal) FROM device_passkeys
+                             WHERE name=?1 HAVING count(*)=1",
+                            [device],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                    })
+                    .ok_or(DeviceError::UnknownDevice)?
+                    .map_err(failed)?
+                    .ok_or(DeviceError::UnknownDevice);
+            }
             if key_of(device).is_some() {
                 return Ok(device.to_owned());
             }

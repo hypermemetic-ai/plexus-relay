@@ -134,13 +134,21 @@ export async function confirmFingerprint(deviceKey: Uint8Array, credentialId: Ui
  */
 export async function pairingRequest(
   token: Invitation, identity: Uint8Array, deviceKey: Uint8Array, keyPackage: Uint8Array,
+  localName?: string, join?: { nonce: Uint8Array; statement: Uint8Array }, signal?: AbortSignal,
 ): Promise<{ packet: Uint8Array<ArrayBuffer>; fingerprint: string }> {
+  if (join && (!localName || decode(token.secret).length !== 32)) throw new Error("Missing local approval or name");
+  if (localName !== undefined && (!localName || localName.trim() !== localName || [...localName].length > 64 ||
+      /^(key|mls):|\p{Cc}/u.test(localName))) throw new Error("Invalid local name");
   const fingerprint = decode(token.fingerprint);
-  const statement = concat(fingerprint, decode(token.group), keyPackage);
-  const credential = await navigator.credentials.create({ publicKey: {
+  const statement = join ? concat(join.statement, decode(token.secret), keyPackage)
+    : concat(fingerprint, decode(token.group), keyPackage);
+  // A new user handle prevents a resident credential overwriting another
+  // device or an account passkey at this same WebAuthn relying party.
+  const userId = localName ? crypto.getRandomValues(new Uint8Array(32)) : fingerprint;
+  const credential = await navigator.credentials.create({ signal, publicKey: {
     rp: { id: location.hostname, name: "Local relay" },
-    user: { id: fingerprint, name: token.name, displayName: token.name },
-    challenge: await challenge("machine-pair", statement),
+    user: { id: userId, name: localName ?? token.name, displayName: localName ?? token.name },
+    challenge: await challenge(join ? "machine-join" : "machine-pair", statement),
     pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
     authenticatorSelection: { userVerification: "required" },
     attestation: token.hardware ? "direct" : "none",
@@ -151,7 +159,7 @@ export async function pairingRequest(
   const response = credential.response;
   const credentialId = new Uint8Array(credential.rawId);
   const body = utf8.encode(JSON.stringify({
-    identity: encode(identity), deviceKey: encode(deviceKey), keyPackage: encode(keyPackage),
+    name: localName, identity: encode(identity), deviceKey: encode(deviceKey), keyPackage: encode(keyPackage),
     credentialId: encode(credentialId),
     attestationObject: encode(new Uint8Array(response.attestationObject)),
     clientDataJSON: encode(new Uint8Array(response.clientDataJSON)),
@@ -164,7 +172,7 @@ export async function pairingRequest(
     }, material, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: decode(token.group) }, key, body);
-    return { packet: concat(PAIR, iv, new Uint8Array(sealed)), fingerprint: await confirmFingerprint(deviceKey, credentialId) };
+    return { packet: concat(join ? concat(utf8.encode("RLJ2"), join.nonce) : PAIR, iv, new Uint8Array(sealed)), fingerprint: await confirmFingerprint(deviceKey, credentialId) };
   } finally {
     secret.fill(0);
     body.fill(0);
@@ -274,11 +282,11 @@ export function joinRecord(nonce: Uint8Array, keyPackage: Uint8Array, credential
 }
 
 /** The passkey's assertion over a challenge: a touch, user verified. */
-export async function assertJoin(challenged: Challenged, statement: Uint8Array, approval?: {id:string; secret:string}) {
+export async function assertJoin(challenged: Challenged, statement: Uint8Array) {
   const credential = await navigator.credentials.get({ mediation: "required", publicKey: {
-    challenge: await challenge("machine-join", approval ? concat(statement, decode(approval.secret)) : statement),
+    challenge: await challenge("machine-join", statement),
     rpId: location.hostname,
-    allowCredentials: [{ type: "public-key", id: approval ? decode(approval.id) : challenged.credentialId }],
+    allowCredentials: [{ type: "public-key", id: challenged.credentialId }],
     userVerification: "required",
     timeout: Math.max(1000, Math.min(120000, challenged.expires * 1000 - Date.now())),
   }});
