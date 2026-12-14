@@ -20,6 +20,7 @@ relay run PROGRAM [--cwd DIR] [--destination NAME]
 relay join SESSION [--after OFFSET] [--destination NAME]
 relay devices [--destination NAME]
 relay watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
+relay desktop DEVICE [--mode off|view|control] [--destination NAME]
 All commands accept --data DIR and --key-file FILE.";
 
 fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {
@@ -59,7 +60,7 @@ async fn main() -> io::Result<()> {
         .unwrap_or_default();
     let command = command.to_str().ok_or_else(usage)?;
     let subject = match command {
-        "run" | "join" | "watch-only" | "allow-input" | "remove" => {
+        "run" | "join" | "watch-only" | "allow-input" | "remove" | "desktop" => {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
         }
@@ -85,6 +86,7 @@ async fn main() -> io::Result<()> {
                 "" => matches!(flag, "--server-key" | "--user" | "--url"),
                 "pair" => matches!(flag, "--origin" | "--name"),
                 "run" => flag == "--cwd",
+                "desktop" => flag == "--mode",
                 "join" => flag == "--after",
                 _ => false,
             };
@@ -153,6 +155,18 @@ async fn main() -> io::Result<()> {
                 {
                     println!("{device}");
                 }
+            }
+            "desktop" => {
+                let mode = if get("--mode").is_some() {
+                    text("--mode")?
+                } else {
+                    "status"
+                };
+                let result = Devices::client(conn)
+                    .desktop(subject, mode.into())
+                    .await
+                    .map_err(io::Error::other)?;
+                println!("{result}");
             }
             "remove" => Devices::client(conn)
                 .remove(subject)

@@ -13,7 +13,20 @@ pub fn echo_server() -> Arc<plexus::Server> {
 }
 
 pub fn paired_server(locus: locus::locus::Locus) -> Arc<plexus::Server> {
+    with_desktop(locus, None)
+}
+
+pub(crate) fn with_desktop(
+    locus: locus::locus::Locus,
+    context: Option<crate::desktop::Context>,
+) -> Arc<plexus::Server> {
+    use crate::desktop::desktop;
     let mut server = with_echo();
+    desktop::serve(
+        desktop::Desktop::new(context),
+        &mut server,
+        desktop::Desktop::NAMESPACE,
+    );
     locus::locus::serve(locus, &mut server, locus::locus::Locus::NAMESPACE);
     // Existing pages pin Echo at hello. The terminal client binds at locus._hash.
     server.hello(echo::Echo::HASH);

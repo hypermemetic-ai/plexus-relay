@@ -267,6 +267,12 @@ export async function openLocal(
     monitor = setTimeout(checkConnection, 2000);
     return {
       echo: new EchoClient(connection),
+      desktopDevice: "key:" + Array.from(key, b => b.toString(16).padStart(2, "0")).join(""),
+      signal: abort.signal,
+      async desktop() {
+        const { DesktopClient } = await import("./desktop.plexus.ts");
+        return new DesktopClient(connection).bind();
+      },
       terminals: () => new Terminals(connection).bind(),
       async close() {
         stop();

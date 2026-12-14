@@ -2,6 +2,7 @@
 //! paired devices. The sealed channel is plexus-mls's `Machine`: this daemon
 //! attaches it to the relay's door, serves each device session it accepts
 //! as that device's key, and keeps pairing and device policy beside its group.
+mod desktop;
 mod device_access;
 pub use device_access::devices;
 #[cfg(test)]
@@ -52,7 +53,10 @@ pub struct LocalRelay {
 /// The paired group, once the directory holds one: the machine, and a
 /// connection of its own to `mls.db` for the daemon's reads.
 #[derive(Default)]
-pub(crate) struct Group(Mutex<Option<(Machine, Connection)>>);
+pub(crate) struct Group {
+    state: Mutex<Option<(Machine, Connection)>>,
+    desktop: desktop::Policy,
+}
 
 impl Group {
     fn machine(&self) -> Option<Machine> {
@@ -68,7 +72,7 @@ impl Group {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Machine, Connection)>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -100,7 +104,10 @@ impl LocalRelay {
             home: relay_key.into(),
             expects: door_interface(user, destination),
             identity: [relay_key, me.principal(), user, destination].map(str::to_owned),
-            group: Arc::default(),
+            group: Arc::new(Group {
+                desktop: desktop::Policy::new(dir),
+                ..Default::default()
+            }),
             locus: locus::locus::Locus::new(
                 Box::new(locus::terminal::pty::Pty),
                 locus::Programs::load(&dir.join("locus.json"))?,
@@ -280,10 +287,20 @@ pub(crate) fn serve_device(
     device_access::writable(group, &principal)?;
     let group = group.clone();
     let device = principal.clone();
-    let server = paired_server(
+    let (lifetime, closed) = tokio::sync::watch::channel(());
+    let context = desktop::Context {
+        group: group.clone(),
+        principal: principal.clone(),
+        closed,
+    };
+    let server = echo_activation::with_desktop(
         locus.with_write_access(move || device_access::writable(&group, &device) == Some(true)),
+        Some(context),
     );
-    Some(async move { server.serve_as(link.channel, Caller::new(principal)).await })
+    Some(async move {
+        let _lifetime = lifetime;
+        server.serve_as(link.channel, Caller::new(principal)).await
+    })
 }
 
 /// The door's client, once the handshake has made it: the machine posts

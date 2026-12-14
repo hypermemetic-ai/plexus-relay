@@ -4,10 +4,14 @@
   "type": "module",
   "scripts": {
     "build": "bash build.sh",
-    "test:contract": "node --test contract.test.mjs"
+    "test:contract": "node --test contract.test.mjs",
+    "test:desktop": "bash desktop-build.sh && node --test desktop.test.mjs"
   },
   "devDependencies": {
     "playwright-core": "1.62.1",
     "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@novnc/novnc": "1.7.0"
   }
 }

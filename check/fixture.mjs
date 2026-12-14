@@ -38,7 +38,7 @@ export async function fixture(t) {
   });
   const server = createServer(async (req, res) => {
     if (req.url === "/") return res.writeHead(200, {"Content-Type":"text/html"}).end("<!doctype html>");
-    if (!/^\/(?:pkg\/)?[\w.-]+\.(?:js|wasm)$/.test(req.url)) return res.writeHead(404).end();
+    if (!/^\/(?:pkg\/|novnc\/(?:[a-zA-Z0-9_-]+\/)+)?[\w.-]+\.(?:js|wasm)$/.test(req.url)) return res.writeHead(404).end();
     try {
       const file = await readFile(join(dist, req.url));
       res.writeHead(200, {"Content-Type":req.url.endsWith(".js") ? "text/javascript" : "application/wasm"}).end(file);

@@ -15,6 +15,8 @@ pub mod devices {
     pub enum DeviceError {
         UnknownDevice,
         Storage,
+        InvalidMode,
+        WatchOnly,
     }
 
     pub struct Devices {
@@ -51,7 +53,71 @@ pub mod devices {
             if count == 0 {
                 return Err(DeviceError::UnknownDevice);
             }
+            if enabled {
+                self.group.desktop.grant.send_if_modified(|grant| {
+                    if grant
+                        .as_ref()
+                        .is_some_and(|g| g.principal == principal && g.control)
+                    {
+                        *grant = None;
+                        return true;
+                    }
+                    false
+                });
+            }
             Ok(())
+        }
+
+        /// The host has one shared screen. Granting another key ends the previous grant.
+        pub fn desktop(&self, device: String, mode: String) -> Result<String, DeviceError> {
+            use crate::desktop::Grant;
+            let principal = self.principal(&device)?;
+            let grants = &self.group.desktop.grant;
+            let mut result = Err(DeviceError::UnknownDevice);
+            grants.send_if_modified(|current| {
+                let Some(can_write) = writable(&self.group, &principal) else {
+                    return false;
+                };
+                if mode == "control" && !can_write {
+                    result = Err(DeviceError::WatchOnly);
+                    return false;
+                }
+                let mine = current.as_ref().filter(|g| g.permits(&principal, false));
+                match mode.as_str() {
+                    "status" => {
+                        result = Ok(match mine {
+                            Some(g) if g.control => "control",
+                            Some(_) => "view",
+                            None => "off",
+                        }
+                        .into());
+                        false
+                    }
+                    "off" => {
+                        result = Ok(mode);
+                        if mine.is_none() {
+                            return false;
+                        }
+                        *current = None;
+                        true
+                    }
+                    "view" | "control" => {
+                        *current = Some(Grant {
+                            principal,
+                            control: mode == "control",
+                            until: tokio::time::Instant::now()
+                                + std::time::Duration::from_secs(900),
+                        });
+                        result = Ok(mode);
+                        true
+                    }
+                    _ => {
+                        result = Err(DeviceError::InvalidMode);
+                        false
+                    }
+                }
+            });
+            result
         }
 
         /// Commit the device's removal from the group and end its sessions.
@@ -89,7 +155,16 @@ pub mod devices {
                 Ok(true)
             });
             match removed {
-                Ok(true) => Ok(()),
+                Ok(true) => {
+                    self.group.desktop.grant.send_if_modified(|g| {
+                        if g.as_ref().is_some_and(|v| v.principal == principal) {
+                            *g = None;
+                            return true;
+                        }
+                        false
+                    });
+                    Ok(())
+                }
                 Ok(false) => Err(DeviceError::UnknownDevice),
                 Err(e) => Err(failed(e)),
             }
@@ -184,7 +259,7 @@ mod tests {
                 .get(),
             "[]"
         );
-        for method in ["list", "watch-only", "remove"] {
+        for method in ["list", "watch-only", "desktop", "remove"] {
             let error = conn
                 .call(&format!("devices.{method}"), serde_json::json!({}))
                 .await
@@ -209,7 +284,13 @@ mod tests {
         let group = held(dir.path());
         let owner = devices::Devices::new(group.clone());
         assert_eq!(owner.list().unwrap(), std::slice::from_ref(&id));
+        let desktop = |mode: &str| owner.desktop(id.clone(), mode.into());
+        assert_eq!(desktop("status").unwrap(), "off");
+        assert_eq!(desktop("control").unwrap(), "control");
         owner.watch_only(id.clone(), true).unwrap();
+        assert_eq!(desktop("status").unwrap(), "off");
+        assert!(matches!(desktop("control"), Err(DeviceError::WatchOnly)));
+        assert_eq!(desktop("view").unwrap(), "view");
         assert_eq!(writable(&group, &id), Some(false));
         owner.watch_only(id.clone(), false).unwrap();
         assert_eq!(writable(&group, &id), Some(true));
@@ -230,6 +311,11 @@ mod tests {
         ));
         let queued = pair.seal(&handshake);
         owner.remove(id.clone()).await.unwrap();
+        assert!(group.desktop.grant.borrow().is_none());
+        assert!(matches!(
+            desktop("control"),
+            Err(DeviceError::UnknownDevice)
+        ));
         assert!(owner.list().unwrap().is_empty());
         assert!(matches!(
             owner.watch_only(id.clone(), false),
