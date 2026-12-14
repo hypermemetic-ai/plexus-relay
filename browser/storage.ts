@@ -166,6 +166,30 @@ export class DeviceStore {
     });
   }
 
+  // Only expose the draft namespace. Never give callers a way to open or
+  // overwrite MLS state or stored messages with a caller-supplied label.
+  async drafts() {
+    const db = await database();
+    try {
+      const row: StateRow | undefined = await request(db.transaction("state").objectStore("state").get(this.id));
+      if (!row) throw new Error("Missing device");
+      const cipher = encryption(row.key, await fileKey(this.id, false), this.id);
+      const state: DeviceState = await cipher.open("state", row);
+      if (!state.joined) throw new Error("Device is not paired");
+      const label = (slot: string) => JSON.stringify(["draft", state.mlsKey, slot]);
+      return {
+        async seal(slot: string, value: unknown) {
+          const { iv, data } = await cipher.seal(label(slot), value);
+          return JSON.stringify([encode(iv), encode(new Uint8Array(data))]);
+        },
+        async open(slot: string, encoded: string) {
+          const [iv, data] = JSON.parse(encoded);
+          return cipher.open(label(slot), { iv: decode(iv), data: decode(data).buffer });
+        },
+      };
+    } finally { db.close(); }
+  }
+
   async history(): Promise<StoredMessage[]> {
     return this.lock("state", async () => {
       const db = await database();

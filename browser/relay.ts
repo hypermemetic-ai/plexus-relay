@@ -540,6 +540,7 @@ export async function openDevice(connection: Connection, user: string, destinati
     joined: () => store.run((_endpoint, state) => ({ result: state.joined === true })),
     resumePair: (signal?: AbortSignal, shown?: (fingerprint: string) => void) =>
       store.lock("pair", () => resumePair(signal, shown)),
+    drafts: () => store.drafts(),
     history: async () => (await store.history()).map(message => record(user, destination, message)),
     destroy: () => { lifetime.abort(); mounted.destroy(); },
   };
