@@ -83,7 +83,7 @@ export async function openDevice(connection: Connection, user: string, destinati
   await init();
   const key = (s: string) => s.replace(/[%\[\],=]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
   const child = `simple_relay.outbox[user=${key(user)},destination=${key(destination)}]`;
-  const uses = ["simple_relay.accept", "simple_relay.send", "simple_relay.find", child + ".read", child + ".watch"];
+  const uses = ["simple_relay.accept", "simple_relay.send", "simple_relay.find", child + ".read", child + ".tail", child + ".watch"];
   let relay!: SimpleRelayClient;
   const mounted = mountNative<SimpleRelayClient>({
     mount(_target, { bus }) {
@@ -208,24 +208,6 @@ export async function openDevice(connection: Connection, user: string, destinati
     });
   }
 
-  // The outbox's last offset: a joining device reads what follows it.
-  async function tail() {
-    let at = 0n;
-    for (;;) {
-      let page;
-      try { page = await outbox.read(at, 500); }
-      catch (err) {
-        if (!(err instanceof PlexusFailure) || err.code !== "gap") throw err;
-        const payload: ReadError = err.payload;
-        if (payload.tag !== "gap") throw err;
-        at = payload.val.first - 1n;
-        continue;
-      }
-      if (!page.items.length) return at;
-      at = page.items[page.items.length - 1].offset;
-    }
-  }
-
   // A further device (PASSKEY-4): given the machine's card, not through the
   // relay, it asks for a challenge, refuses one the card's key did not
   // sign, registers a fresh passkey (legacy cards use an assertion), and
@@ -234,52 +216,9 @@ export async function openDevice(connection: Connection, user: string, destinati
     const card = parseCard(text);
     if (card.name !== destination) throw new Error("This card is for another destination");
     await store.lock("pair", async () => {
-      const device = await store.run((endpoint, s) => {
-        if (s.joined) throw new Error("Device already paired");
-        if (s.admissionKey && (s.admissionKey !== card.key || s.group !== card.group || s.mlsKey !== card.mlsKey)) {
-          throw new Error("Pairing destination changed");
-        }
-        s.admissionKey = card.key;
-        s.group = card.group;
-        s.mlsKey = card.mlsKey;
-        s.admitted = true;
-        return { result: {
-          identity: decode(s.identity), key: new Uint8Array(endpoint().key()),
-          package: new Uint8Array(endpoint().key_package()), from: s.joinFrom,
-        }, save: true };
-      });
-      let from = device.from === undefined ? undefined : BigInt(device.from);
-      if (from === undefined) {
-        const at = from = await tail();
-        await store.run((_client, s) => { s.joinFrom = at.toString(); return { result: undefined, save: true }; });
-      }
-      await relay.send(destination, askRecord(device.key, device.identity));
-      const timeout = AbortSignal.timeout(300000);
-      const until = signal ? AbortSignal.any([timeout, signal]) : timeout;
-      let answered = false;
-      for await (const entry of watch(outbox.watch(from), until)) {
-        const challenged = await openChallenge(entry.sealed, card, device.key);
-        // Recovery replays from the original cursor to collect a lost Welcome.
-        // Never prompt for a registration on an already expired challenge.
-        if (challenged && !answered && challenged.expires * 1000 > Date.now()) {
-          const statement = joinStatement(challenged.nonce, device.key, card);
-          if (approval) {
-            const fingerprint = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", decode(card.mlsKey))));
-            const {packet} = await pairingRequest({
-              ...card, fingerprint, expires: challenged.expires, origin: location.origin,
-              secret: approval.secret, hardware: approval.hardware,
-            }, device.identity, device.key, device.package, approval.name, {nonce: challenged.nonce, statement}, until, prompt);
-            await relay.send(destination, packet);
-          } else {
-            const proof = await assertJoin(challenged, statement);
-            await relay.send(destination, joinRecord(challenged.nonce, device.package, proof.credentialId,
-              proof.authenticatorData, proof.clientDataJSON, proof.signature));
-          }
-          answered = true;
-          continue;
-        }
-        if (!isWelcome(entry.sealed)) continue;
-        const joined = await store.run((endpoint, s) => {
+      async function acceptWelcome(entry: Entry) {
+        if (!isWelcome(entry.sealed)) return false;
+        return store.run((endpoint, s) => {
           try {
             endpoint().join_destination(decode(card.group), utf8.encode("relay"), decode(card.mlsKey), entry.sealed);
           } catch (err) {
@@ -293,9 +232,93 @@ export async function openDevice(connection: Connection, user: string, destinati
           s.joined = true;
           s.cursor = entry.offset.toString();
           delete s.joinFrom;
+          delete s.joinSubmitted;
           return { result: true, save: true };
         });
-        if (joined) return;
+      }
+
+      const pending = await store.run((_, s) => {
+        if (s.joined) throw new Error("Device already paired");
+        if (s.admissionKey && (s.admissionKey !== card.key || s.group !== card.group || s.mlsKey !== card.mlsKey)) {
+          throw new Error("Pairing destination changed");
+        }
+        return {result: {from: s.joinFrom, submitted: s.joinSubmitted}};
+      });
+      const latest = await outbox.tail();
+      // A replacement host code supersedes the old approval. First collect
+      // any Welcome committed for that attempt, including older browsers
+      // which did not distinguish cancellation from submission.
+      if (approval && pending.from !== undefined && pending.submitted !== false) {
+        let cursor = BigInt(pending.from);
+        while (cursor < latest) {
+          signal?.throwIfAborted();
+          let page;
+          try { page = await outbox.read(cursor, 8); }
+          catch (e) {
+            if (!(e instanceof PlexusFailure) || e.code !== "gap") throw e;
+            const gap: ReadError = e.payload;
+            if (gap.tag !== "gap" || gap.val.first <= cursor + 1n) throw e;
+            cursor = gap.val.first - 1n;
+            continue;
+          }
+          if (!page.items.length) break;
+          for (const entry of page.items) {
+            if (await acceptWelcome(entry)) return;
+            cursor = entry.offset;
+          }
+        }
+      }
+      signal?.throwIfAborted();
+      const device = await store.run((endpoint, s) => {
+        if (s.joined) throw new Error("Device already paired");
+        // An identical ask would only return its original receipt, even
+        // after the host challenge expired. Renew unjoined keys only.
+        if (approval && s.joinFrom !== undefined) {
+          s.snapshot = "";
+          s.identity = encode(crypto.getRandomValues(new Uint8Array(32)));
+        }
+        if (approval || s.joinFrom === undefined) s.joinFrom = latest.toString();
+        if (approval) s.joinSubmitted = false;
+        s.admissionKey = card.key;
+        s.group = card.group;
+        s.mlsKey = card.mlsKey;
+        s.admitted = true;
+        return { result: {
+          identity: decode(s.identity), key: new Uint8Array(endpoint().key()),
+          package: new Uint8Array(endpoint().key_package()), from: BigInt(s.joinFrom),
+        }, save: true };
+      });
+      signal?.throwIfAborted();
+      await relay.send(destination, askRecord(device.key, device.identity));
+      const timeout = AbortSignal.timeout(300000);
+      const until = signal ? AbortSignal.any([timeout, signal]) : timeout;
+      let answered = false;
+      for await (const entry of watch(outbox.watch(device.from), until)) {
+        const challenged = await openChallenge(entry.sealed, card, device.key);
+        // Recovery replays from the original cursor to collect a lost Welcome.
+        // Never prompt for a registration on an already expired challenge.
+        if (challenged && !answered && challenged.expires * 1000 > Date.now()) {
+          const statement = joinStatement(challenged.nonce, device.key, card);
+          if (approval) {
+            const fingerprint = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", decode(card.mlsKey))));
+            const {packet} = await pairingRequest({
+              ...card, fingerprint, expires: challenged.expires, origin: location.origin,
+              secret: approval.secret, hardware: approval.hardware,
+            }, device.identity, device.key, device.package, approval.name, {nonce: challenged.nonce, statement}, until, prompt);
+            await store.run((_, s) => {
+              s.joinSubmitted = true;
+              return { result: undefined, save: true };
+            });
+            await relay.send(destination, packet);
+          } else {
+            const proof = await assertJoin(challenged, statement);
+            await relay.send(destination, joinRecord(challenged.nonce, device.package, proof.credentialId,
+              proof.authenticatorData, proof.clientDataJSON, proof.signature));
+          }
+          answered = true;
+          continue;
+        }
+        if (await acceptWelcome(entry)) return;
       }
       throw new Error("Outbox closed before Welcome");
     });
