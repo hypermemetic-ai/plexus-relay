@@ -280,7 +280,16 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
   await page.waitForFunction(() => viewStats.length === 1);
   assert.ok(await page.evaluate(() => reports.length === recorded && !viewStats[0].samples));
   const closed = once(sockets.at(-1), "close");
-  await page.evaluate(() => session.close());
+  if (native) {
+    // Keep signaling, Echo and video open together. Removal must terminate
+    // both live peers even when the page does not request a disconnect.
+    await owner("remove", id);
+    await page.waitForFunction(() => device.removed.aborted && rpc.ended.aborted && live.ended.aborted);
+    await assert.rejects(page.evaluate(() => device.connect()), /not joined/);
+    assert.equal((await owner("devices")).stdout.trim(), "");
+  } else {
+    await page.evaluate(() => session.close());
+  }
   await closed;
   assert.ok(await page.evaluate(() => rpc.ended.aborted));
   assert.ok(await page.evaluate(() => live.ended.aborted));

@@ -154,6 +154,13 @@ impl LocalRelay {
         let [relay, key, user, destination] = &self.identity;
         store::check_identity(&state, relay, key, user, destination)?;
         let db = store::connect(&self.dir)?;
+        // An App2 host may already have a group created before named keys.
+        // Retire the shared-passkey join on upgrade, before accepting traffic.
+        // Keep existing leaves and make the decision survive a daemon restart.
+        if std::env::var_os("RELAY_REQUIRE_LOCAL_APPROVAL").is_some() {
+            db.execute("INSERT OR IGNORE INTO local_approval_only VALUES(1)", [])
+                .map_err(store::storage)?;
+        }
         let machine = machine_of(state, self.confirm.clone())?;
         *self.group.lock() = Some((machine.clone(), db));
         Ok(Some(machine))

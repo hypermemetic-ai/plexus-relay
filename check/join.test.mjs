@@ -300,3 +300,40 @@ test("named local approvals register separate passkeys and survive removal of th
   assert.equal(await attempt, "rejected");
   assert.deepEqual(await devices(f,name), [second + "\tPhone"]);
 });
+
+test("App2 upgrades a shared-passkey group without displacing its current browser", {timeout:60000}, async t => {
+  const f = await fixture(t);
+  const name = "older";
+  const token = await f.local(name);
+  const a = await f.device(name);
+  await deadline(a.pair(token), "old unnamed pairing");
+  const card = await f.card(name);
+  const before = await devices(f,name);
+  assert.equal(before.length,1);
+  await f.killLocal(name);
+  const old = process.env.RELAY_REQUIRE_LOCAL_APPROVAL;
+  try {
+    process.env.RELAY_REQUIRE_LOCAL_APPROVAL = "1";
+    await f.startLocal(name);
+  } finally {
+    if (old === undefined) delete process.env.RELAY_REQUIRE_LOCAL_APPROVAL;
+    else process.env.RELAY_REQUIRE_LOCAL_APPROVAL = old;
+  }
+  await a.page.evaluate(() => device.send("upgraded"));
+  assert.equal((await take(a.page,1))[0].text,"upgraded");
+  await f.killLocal(name);
+  await f.startLocal(name);
+  await a.page.evaluate(() => device.send("retained"));
+  assert.equal((await take(a.page,1))[0].text,"retained");
+  const b = await f.device(name);
+  await sharePasskey(a,b);
+  const attempt = b.page.evaluate(card => device.join(card, AbortSignal.timeout(3500)).then(
+    () => "joined", () => "rejected"), card);
+  await awaitEntry(f,name,0,"RLJ1");
+  assert.equal(await attempt, "rejected");
+  assert.deepEqual(await devices(f,name),before);
+  const {stdout} = await run(join(bin, "relay"), ["approve-join", "--data", f.localDir(name)]);
+  const c = await f.device(name);
+  await deadline(c.page.evaluate(({card,secret})=>device.join(card,undefined,{name:"New",secret}), JSON.parse(stdout)), "host approval");
+  assert.equal((await devices(f,name)).length,2);
+});
