@@ -28,6 +28,15 @@ pub mod devices {
             Self { group }
         }
 
+        /// Hold a desktop-only, mutually pinned agent lease until cancellation.
+        pub async fn axon(
+            &self,
+            key: String,
+            rights: String,
+        ) -> Result<impl futures::Stream<Item = String>, DeviceError> {
+            crate::agent_desktop::open(self.group.desktop.clone(), key, rights).await
+        }
+
         /// Paired device identifiers for this destination.
         pub fn list(&self) -> Result<Vec<String>, DeviceError> {
             let listed = self.group.read(|db| {

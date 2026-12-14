@@ -2,6 +2,7 @@
 # The only display in this test is private to the test user.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ ${1:-} == --agent ]]; then export LOCUS_GEOMETRY=800x600; exec plexus-desktop/virtual-display node --test check/agent.test.mjs; fi
 unset DISPLAY WAYLAND_DISPLAY RELAY_DESKTOP_PROVIDER RELAY_DESKTOP_COMMAND_ONLY
 dir=$(mktemp -d)
 trap 'if [[ -n ${pid:-} ]]; then kill "$pid" 2>/dev/null || :; wait "$pid" || :; fi; rm -rf -- "$dir"' EXIT

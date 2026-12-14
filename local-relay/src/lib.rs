@@ -3,6 +3,7 @@
 //! attaches it to the relay's door, serves each device session it accepts
 //! as that device's key, and keeps pairing and device policy beside its group.
 mod device_access;
+mod agent_desktop;
 pub use device_access::devices;
 #[cfg(test)]
 extern crate self as plexus_locus;

@@ -26,7 +26,8 @@ locus approve-join [--data DIR]
 locus devices | audit [--destination NAME]
 locus watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
 locus share DEVICE --mode clipboard|file < input
-locus desktop [DEVICE] [--mode off|view|control|admin|observations|observe|changes|recall|no-observe|no-changes|no-recall] [--destination NAME]
+locus axon KEY --mode observe,changes,recall,input,inspect [--destination NAME]
+locus desktop [DEVICE] [--mode off|view|control|admin|observations|observe|changes|recall|no-observe|no-changes|no-recall|input|no-input|inspect|no-inspect|supervise|no-supervise] [--destination NAME]
 All commands accept --data DIR. Connect and resume use its saved computer key.";
 
 fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {
@@ -80,7 +81,7 @@ async fn main() -> io::Result<()> {
         {
             String::new()
         }
-        "share" | "run" | "join" | "watch-only" | "allow-input" | "remove" | "desktop" => {
+        "axon" | "share" | "run" | "join" | "watch-only" | "allow-input" | "remove" | "desktop" => {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
         }
@@ -109,7 +110,7 @@ async fn main() -> io::Result<()> {
                 "connect" | "resume" => matches!(flag, "--origin" | "--server-key" | "--name"),
                 "pair" => matches!(flag, "--origin" | "--name"),
                 "run" => flag == "--cwd",
-                "share" | "desktop" => flag == "--mode",
+                "axon" | "share" | "desktop" => flag == "--mode",
                 "join" => flag == "--after",
                 _ => false,
             };
@@ -211,6 +212,17 @@ async fn main() -> io::Result<()> {
                     .transpose()?
                     .or((command == "run").then_some(0));
                 return terminal_cli::join(&client, &id, after).await;
+            }
+            "axon" => {
+                use futures::StreamExt;
+                use std::io::Write;
+                let mut stream = Devices::client(conn)
+                    .axon(subject, text("--mode")?.into())
+                    .map_err(io::Error::other)?;
+                while let Some(endpoint) = stream.next().await {
+                    println!("{}", endpoint.map_err(io::Error::other)?);
+                    io::stdout().flush()?;
+                }
             }
             "share" => {
                 use base64::{Engine, engine::general_purpose::STANDARD};

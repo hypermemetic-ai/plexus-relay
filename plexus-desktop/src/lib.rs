@@ -12,6 +12,7 @@ compile_error!("Select exactly one desktop provider: linux (default), macos or w
     all(feature = "linux", not(target_os = "linux"))
 ))]
 compile_error!("Provider must match the target OS");
+mod actions;
 #[cfg(all(feature = "linux", target_os = "linux"))]
 #[path = "video.rs"]
 mod external;
@@ -21,6 +22,7 @@ mod observations;
     all(feature = "macos", target_os = "macos")
 ))]
 mod platform;
+mod semantic;
 #[path = "physical.rs"]
 mod video;
 #[cfg(all(feature = "linux", target_os = "linux"))]
@@ -322,6 +324,8 @@ struct Grant {
 #[derive(Clone)]
 pub struct Policy {
     hub: observations::Hub,
+    input: Arc<tokio::sync::Mutex<()>>,
+    inspection: Arc<tokio::sync::Mutex<()>>,
     pub(crate) socket: std::path::PathBuf,
     slot: Arc<tokio::sync::Semaphore>,
     grant: watch::Sender<Option<Grant>>,
@@ -331,6 +335,8 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             hub: Default::default(),
+            input: Default::default(),
+            inspection: Default::default(),
             socket: Default::default(),
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             grant: watch::channel(None).0,
@@ -364,6 +370,7 @@ impl Policy {
 
     /// End any live control session on downgrade, or all access on removal.
     pub fn revoke(&self, principal: &str, control_only: bool) {
+        let _ = self.hub.set(principal, "no-input");
         if !control_only {
             let _ = self.hub.set(principal, "off");
         }
@@ -412,7 +419,10 @@ impl Policy {
             mode.as_str(),
             "status" | "view" | "control" | "admin" | "off"
         ) {
-            permission().ok_or(AccessError::UnknownDevice)?;
+            let writable = permission().ok_or(AccessError::UnknownDevice)?;
+            if mode == "input" && !writable {
+                return Err(AccessError::WatchOnly);
+            }
             return self.hub.set(&principal, &mode);
         }
         let grants = &self.grant;
@@ -523,6 +533,17 @@ pub mod desktop {
         pub permission: String,
     }
 
+    pub struct Element {
+        pub id: String,
+        pub parent: String,
+        pub role: String,
+        pub name: String,
+    }
+    pub struct Controller {
+        pub principal: String,
+        pub paused: bool,
+        pub seconds: u32,
+    }
     pub struct Frame {
         pub revision: u64,
         pub age_ms: u64,
@@ -547,6 +568,7 @@ pub mod desktop {
     pub enum DesktopError {
         Denied,
         InvalidOffer,
+        InvalidInput,
         Busy,
         Unavailable,
     }
@@ -558,6 +580,160 @@ pub mod desktop {
     impl Desktop {
         pub(crate) fn new(context: Option<Context>) -> Self {
             Self { context }
+        }
+
+        /// Independent, currently enabled permissions for this caller.
+        pub fn permissions(&self) -> Result<Vec<String>, DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            if (ctx.writable)().is_none() || ctx.closed.has_changed().unwrap_or(true) {
+                return Err(DesktopError::Denied);
+            }
+            Ok(ctx
+                .policy
+                .hub
+                .set(&ctx.principal, "observations")
+                .map_err(|_| DesktopError::Denied)?
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect())
+        }
+        /// Read or manage the current automation grant. Mutations require its exact key.
+        pub fn supervise(
+            &self,
+            action: String,
+            expected: String,
+        ) -> Result<Controller, DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            ctx.policy.hub.supervise(ctx, &action, &expected)
+        }
+        /// List accessible desktop windows.
+        pub async fn windows(&self) -> Result<Vec<Element>, DesktopError> {
+            semantic::call(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                "windows",
+                None,
+            )
+            .await
+        }
+        /// Read the bounded accessibility tree, excluding password entries.
+        pub async fn inspect(&self) -> Result<Vec<Element>, DesktopError> {
+            semantic::call(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                "inspect",
+                None,
+            )
+            .await
+        }
+        /// Focus an accessible element.
+        pub async fn focus(&self, id: String) -> Result<(), DesktopError> {
+            semantic::call(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                "focus",
+                Some(id),
+            )
+            .await
+            .map(|_| ())
+        }
+        /// Invoke the default action of a current accessible element.
+        pub async fn activate(&self, id: String) -> Result<(), DesktopError> {
+            semantic::call(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                "activate",
+                Some(id),
+            )
+            .await
+            .map(|_| ())
+        }
+        /// Move the pointer in source pixels.
+        pub async fn pointer(&self, x: u32, y: u32) -> Result<(), DesktopError> {
+            actions::run(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                actions::Action::Point(x, y, 0, 0),
+            )
+            .await
+        }
+        /// Click at the source pixel with the left, right or middle button.
+        pub async fn click(
+            &self,
+            x: u32,
+            y: u32,
+            button: Option<String>,
+        ) -> Result<(), DesktopError> {
+            let mask = match button.as_deref().unwrap_or("left") {
+                "left" => 1,
+                "right" => 4,
+                "middle" => 2,
+                _ => return Err(DesktopError::InvalidInput),
+            };
+            actions::run(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                actions::Action::Point(x, y, mask, 0),
+            )
+            .await
+        }
+        /// Positive steps scroll down. Coordinates are source pixels.
+        pub async fn scroll(&self, x: u32, y: u32, steps: i32) -> Result<(), DesktopError> {
+            actions::run(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                actions::Action::Point(x, y, 0, steps),
+            )
+            .await
+        }
+        /// Press and release one named key.
+        pub async fn keyboard(&self, key: String) -> Result<(), DesktopError> {
+            if key.contains(',') {
+                return Err(DesktopError::InvalidInput);
+            }
+            actions::run(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                actions::Action::Keys(key),
+            )
+            .await
+        }
+        /// Press and release a chord such as ctrl,s.
+        pub async fn hotkey(&self, keys: String) -> Result<(), DesktopError> {
+            actions::run(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                actions::Action::Keys(keys),
+            )
+            .await
+        }
+        /// Type printable ASCII, tabs and newlines using the native keyboard.
+        pub async fn type_(&self, text: String) -> Result<(), DesktopError> {
+            actions::run(
+                self.context.as_ref().ok_or(DesktopError::Denied)?,
+                actions::Action::Text(text),
+            )
+            .await
+        }
+        /// Wait up to 30 seconds for a newer visual revision.
+        pub async fn wait_for_change(&self, after: u64) -> Result<Option<Change>, DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            let mut sub = ctx.policy.hub.subscribe(ctx, "changes")?;
+            tokio::time::timeout(Duration::from_secs(30), async move {
+                while let Some(frame) = sub.next().await {
+                    let change = frame.change();
+                    if change.revision > after {
+                        return Ok(Some(change));
+                    }
+                }
+                Err(DesktopError::Denied)
+            })
+            .await
+            .unwrap_or(Ok(None))
+        }
+
+        /// Crop source pixels before scaling. Up to 400000 pixels per request.
+        pub async fn region(
+            &self,
+            x: u32,
+            y: u32,
+            width: u32,
+            height: u32,
+        ) -> Result<Frame, DesktopError> {
+            let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            ctx.policy.hub.region(ctx, x, y, width, height).await
         }
 
         /// Wait for a fresh sample from the selected native desktop.
@@ -687,6 +863,7 @@ pub mod desktop {
             let (tx, rx) = mpsc::channel(1);
             tokio::spawn(async move {
                 let slot = Arc::new(slot);
+                let _viewer = hub.viewer(control);
                 let signal = async {
                     futures::pin_mut!(answers);
                     if let Some(sdp) = answers.next().await
@@ -845,6 +1022,11 @@ pub fn mount(server: &mut plexus::Server, context: Option<Context>) {
         server,
         turn::Turn::NAMESPACE,
     );
+    mount_desktop(server, context);
+}
+
+/// Mount only the desktop activation for a scoped Axon connection.
+pub fn mount_desktop(server: &mut plexus::Server, context: Option<Context>) {
     desktop::serve(
         desktop::Desktop::new(context),
         server,

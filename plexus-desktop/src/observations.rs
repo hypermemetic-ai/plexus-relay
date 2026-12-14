@@ -16,6 +16,11 @@ const WINDOW: Duration = Duration::from_secs(30);
 const TTL: Duration = Duration::from_secs(900);
 const BUDGET: usize = 8 * 1024 * 1024;
 
+struct Crop {
+    bounds: (u32, u32, u32, u32),
+    since: Instant,
+    reply: tokio::sync::oneshot::Sender<Result<Frame, DesktopError>>,
+}
 struct Grant {
     since: Instant,
     // Dropping this sender invalidates streams even on immediate regrant.
@@ -23,20 +28,41 @@ struct Grant {
 }
 #[derive(Default)]
 struct State {
+    crop: Option<Crop>,
+    fingerprint: Option<u64>,
+    hashing: std::hash::RandomState,
+
     grants: HashMap<(String, String), Grant>,
     latest: Option<Arc<Sample>>,
     history: VecDeque<Arc<Sample>>,
     revision: u64,
     last_attempt: Option<Instant>,
     running: bool,
+    paused: bool,
+    human: bool,
+    viewer: bool,
+}
+pub(super) struct Viewer(Hub);
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock().unwrap();
+        s.human = false;
+        s.viewer = false;
+        if !s.active() {
+            s.latest = None;
+            s.history.clear();
+        }
+    }
 }
 impl State {
     // An abandoned stream may still own a tick receiver after revocation.
     // Only subscriptions to current, unexpired grants justify capture.
     fn active(&self) -> bool {
-        self.grants
-            .values()
-            .any(|g| g.cancel.receiver_count() > 0 && Instant::now() < g.since + TTL)
+        self.grants.iter().any(|((_, r), g)| {
+            Instant::now() < g.since + TTL
+                && ((matches!(r.as_str(), "observe" | "changes") && g.cancel.receiver_count() > 0)
+                    || (self.viewer && r == "recall"))
+        })
     }
 
     fn prune(&mut self) {
@@ -98,24 +124,133 @@ impl Default for Hub {
     }
 }
 impl Hub {
+    pub(super) fn permission(
+        &self,
+        id: &str,
+        right: &str,
+    ) -> Result<watch::Receiver<()>, DesktopError> {
+        let mut s = self.state.lock().unwrap();
+        s.prune();
+        if right == "input" && s.paused {
+            return Err(DesktopError::Denied);
+        }
+        s.grants
+            .get(&(id.into(), right.into()))
+            .map(|g| g.cancel.subscribe())
+            .ok_or(DesktopError::Denied)
+    }
+    // The exclusive desktop slot outlives this guard.
+    pub(super) fn viewer(&self, control: bool) -> Viewer {
+        let mut s = self.state.lock().unwrap();
+        s.viewer = true;
+        s.human = control;
+        if control {
+            // Never leave the displaced controller watching the human type.
+            if let Some((owner, _)) = s.grants.keys().find(|(_, r)| r == "input").cloned() {
+                s.grants.retain(|(p, _), _| p != &owner);
+                s.prune();
+            }
+        }
+        Viewer(self.clone())
+    }
+    pub(super) fn supervise(
+        &self,
+        ctx: &Context,
+        action: &str,
+        expected: &str,
+    ) -> Result<super::desktop::Controller, DesktopError> {
+        if (ctx.writable)().is_none() || ctx.closed.has_changed().unwrap_or(true) {
+            return Err(DesktopError::Denied);
+        }
+        if action == "takeover"
+            && ((ctx.writable)() != Some(true)
+                || !ctx
+                    .policy
+                    .grant
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|g| g.permits(&ctx.principal, true)))
+        {
+            return Err(DesktopError::Denied);
+        }
+        let mut s = self.state.lock().unwrap();
+        s.prune();
+        if !s
+            .grants
+            .contains_key(&(ctx.principal.clone(), "supervise".into()))
+        {
+            return Err(DesktopError::Denied);
+        }
+        let id = s
+            .grants
+            .keys()
+            .find(|(_, r)| r == "input")
+            .map(|(p, _)| p.clone())
+            .unwrap_or_default();
+        if action != "status" && (id.is_empty() || expected != id) {
+            return Err(DesktopError::Denied);
+        }
+        let key = (id.clone(), "input".to_owned());
+        match action {
+            "status" => {}
+            "pause" | "resume" => {
+                s.paused = action == "pause";
+                s.grants.get_mut(&key).unwrap().cancel = watch::channel(()).0;
+            }
+            "revoke" | "takeover" => {
+                s.grants.retain(|(p, _), _| p != &id);
+                s.prune();
+            }
+            _ => return Err(DesktopError::InvalidInput),
+        }
+        let g = s.grants.get(&key);
+        Ok(super::desktop::Controller {
+            principal: if g.is_some() { id } else { String::new() },
+            paused: g.is_some() && s.paused,
+            seconds: g
+                .map(|g| {
+                    (g.since + TTL)
+                        .saturating_duration_since(Instant::now())
+                        .as_secs() as u32
+                })
+                .unwrap_or(0),
+        })
+    }
     pub(super) fn set(&self, id: &str, mode: &str) -> Result<String, AccessError> {
         let mut state = self.state.lock().unwrap();
         state.prune();
         if mode == "off" {
             state.grants.retain(|(p, _), _| p != id);
         } else if mode == "observations" {
-            return Ok(["observe", "changes", "recall"]
-                .into_iter()
-                .filter(|r| state.grants.contains_key(&(id.into(), r.to_string())))
-                .collect::<Vec<_>>()
-                .join(","));
+            return Ok([
+                "observe",
+                "changes",
+                "recall",
+                "input",
+                "supervise",
+                "inspect",
+            ]
+            .into_iter()
+            .filter(|r| state.grants.contains_key(&(id.into(), r.to_string())))
+            .collect::<Vec<_>>()
+            .join(","));
         } else {
             let right = mode.strip_prefix("no-").unwrap_or(mode);
-            if !matches!(right, "observe" | "changes" | "recall") {
+            if !matches!(
+                right,
+                "observe" | "changes" | "recall" | "input" | "supervise" | "inspect"
+            ) {
                 return Err(AccessError::InvalidMode);
             }
             let key = (id.into(), right.into());
             if mode == right {
+                if right == "input" {
+                    if state.human {
+                        return Err(AccessError::WatchOnly);
+                    }
+                    state.grants.retain(|(_, r), _| r != "input");
+                    state.paused = false;
+                }
                 state.grants.insert(
                     key,
                     Grant {
@@ -175,6 +310,40 @@ impl Hub {
             last: None,
         })
     }
+    pub(super) async fn region(
+        &self,
+        ctx: &Context,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Frame, DesktopError> {
+        if w == 0 || h == 0 || w > 1440 || h > 900 || w * h > 400_000 {
+            return Err(DesktopError::InvalidInput);
+        }
+        let mut sub = self.subscribe(ctx, "observe")?;
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.crop.as_ref().is_some_and(|c| !c.reply.is_closed()) {
+                return Err(DesktopError::Busy);
+            }
+            state.crop = Some(Crop {
+                bounds: (x, y, w, h),
+                since: Instant::now(),
+                reply,
+            });
+        }
+        tokio::select! {biased;
+            _=sub.cancel.changed()=>Err(DesktopError::Denied),
+            _=sub.ctx.closed.changed()=>Err(DesktopError::Denied),
+            _=tokio::time::sleep_until(sub.until)=>Err(DesktopError::Denied),
+            result=tokio::time::timeout(Duration::from_secs(45),rx)=>{
+                if (ctx.writable)().is_none() || sub.cancel.has_changed().unwrap_or(true){return Err(DesktopError::Denied)}
+                result.ok().and_then(Result::ok).ok_or(DesktopError::Unavailable)?
+            }
+        }
+    }
     pub(super) fn recall(&self, ctx: &Context, ago_ms: u32) -> Result<Option<Frame>, DesktopError> {
         if (ctx.writable)().is_none() || ctx.closed.has_changed().unwrap_or(true) {
             return Err(DesktopError::Denied);
@@ -196,14 +365,15 @@ impl Hub {
         Ok(sample.map(|s| s.frame()))
     }
     pub(super) fn wanted(&self) -> bool {
-        self.tick.receiver_count() > 0 && self.state.lock().unwrap().active()
+        self.state.lock().unwrap().active()
     }
     pub(super) fn finish_if_idle(&self) -> bool {
         let mut state = self.state.lock().unwrap();
         state.prune();
-        if self.tick.receiver_count() > 0 && state.active() {
+        if state.active() {
             return false;
         }
+        state.crop = None;
         state.latest = None;
         state.history.clear();
         state.last_attempt = None;
@@ -212,6 +382,7 @@ impl Hub {
     }
     pub(super) fn failed(&self) {
         let mut state = self.state.lock().unwrap();
+        state.crop = None;
         state.latest = None;
         state.history.clear();
         // Never retry a rejected screen selection on behalf of an old stream.
@@ -248,11 +419,11 @@ impl Hub {
         {
             return;
         }
-        if state
-            .latest
-            .as_ref()
-            .is_none_or(|s| (s.source_width, s.source_height) != (w, h) || s.jpeg != jpeg)
-        {
+        // Preserve revision across short snapshot calls without keeping pixels.
+        use std::hash::BuildHasher;
+        let hash = state.hashing.hash_one((w, h, &jpeg));
+        if state.fingerprint != Some(hash) {
+            state.fingerprint = Some(hash);
             state.revision += 1;
         }
         let sample = Arc::new(Sample {
@@ -276,7 +447,46 @@ impl Hub {
             }
         }
         self.tick.send_replace(());
+        if state.crop.as_ref().is_some_and(|c| c.since <= at) {
+            let crop = state.crop.take().unwrap();
+            let revision = state.revision;
+            drop(state);
+            if !crop.reply.is_closed() {
+                let _ = crop
+                    .reply
+                    .send(region_frame(crop.bounds, w, h, rgba, revision, at));
+            }
+        }
     }
+}
+
+fn region_frame(
+    (x, y, w, h): (u32, u32, u32, u32),
+    sw: u32,
+    sh: u32,
+    rgba: &[u8],
+    revision: u64,
+    at: Instant,
+) -> Result<Frame, DesktopError> {
+    if x >= sw || y >= sh || w > sw - x || h > sh - y {
+        return Err(DesktopError::InvalidInput);
+    }
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for row in y..y + h {
+        let i = ((row * sw + x) * 4) as usize;
+        pixels.extend_from_slice(&rgba[i..i + w as usize * 4]);
+    }
+    let (width, height, jpeg) = encode(w, h, &pixels).ok_or(DesktopError::Unavailable)?;
+    Ok(Sample {
+        at,
+        revision,
+        width,
+        height,
+        source_width: w,
+        source_height: h,
+        jpeg,
+    }
+    .frame())
 }
 
 pub(super) struct Subscription {
@@ -363,6 +573,36 @@ mod tests {
         })
     }
     #[test]
+    fn takeover_invalidates_existing_permits_and_blocks_regrant() {
+        let policy = crate::Policy::default();
+        let hub = &policy.hub;
+        let (_tx, rx) = watch::channel(());
+        let agent = policy.session("agent".into(), rx.clone(), || Some(true));
+        let owner = policy.session("owner".into(), rx, || Some(true));
+        hub.set("agent", "input").unwrap();
+        hub.set("agent", "observe").unwrap();
+        hub.set("owner", "supervise").unwrap();
+        hub.set("other", "observe").unwrap();
+        let original = crate::actions::Permit::new(&agent).unwrap();
+        hub.supervise(&owner, "pause", "agent").unwrap();
+        assert!(crate::actions::Permit::new(&agent).is_err());
+        assert!(hub.permission("agent", "observe").is_ok());
+        hub.supervise(&owner, "resume", "agent").unwrap();
+        assert!(original.check().is_err());
+        let resumed = crate::actions::Permit::new(&agent).unwrap();
+        let viewer = hub.viewer(true);
+        assert!(resumed.check().is_err());
+        assert!(hub.permission("agent", "observe").is_err());
+        assert!(hub.permission("other", "observe").is_ok());
+        assert!(hub.set("agent", "input").is_err());
+        drop(viewer);
+        assert!(crate::actions::Permit::new(&agent).is_err());
+        hub.set("agent", "input").unwrap();
+        assert!(resumed.check().is_err());
+        assert!(crate::actions::Permit::new(&agent).is_ok());
+    }
+
+    #[test]
     fn history_cannot_cross_approval_boundaries() {
         let hub = Hub::default();
         let policy = crate::Policy::default();
@@ -396,6 +636,8 @@ mod tests {
         state.history.push_back(frame(Instant::now()));
         state.prune();
         assert_eq!(state.history.len(), 1);
+        assert!(!state.active());
+        state.viewer = true;
         assert!(state.active());
         state.grants.values_mut().next().unwrap().since = Instant::now() - TTL;
         state.prune();

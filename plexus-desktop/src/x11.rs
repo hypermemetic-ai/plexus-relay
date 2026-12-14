@@ -133,7 +133,10 @@ impl Desktop {
         })
     }
 
-    fn size(&self) -> Result<(u16, u16)> {
+    pub(super) fn has_key(&self, key: u32) -> bool {
+        self.keys.contains_key(&key)
+    }
+    pub(super) fn size(&self) -> Result<(u16, u16)> {
         // The root can resize during a lease.
         let g = self.conn.get_geometry(self.root)?.reply()?;
         ensure!(

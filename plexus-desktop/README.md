@@ -67,6 +67,67 @@ The first request uses the selected built-in capture provider and may prompt for
 
 History is disabled by default. While capture is requested and at least one explicit recall grant exists, the host keeps up to 30 seconds or 8 MiB of sampled JPEG payloads in memory, whichever limit comes first. Granting recall alone does not start capture. A reader cannot retrieve frames from before its own grant. History is cleared when the last sampler stops or the last recall grant is removed. A recall grant can see samples taken for other subscribers. Clients can retain frames they already received.
 
+### Axon automation and App2 supervision
+
+The computer owner can expose just the desktop activation to an agent.
+Run `axon enroll studio` on the agent side, verify its public principal,
+then run the following on the computer with a running Locus owner service.
+Select only the needed grants from the example.
+
+```sh
+locus axon "$AGENT_KEY" --mode observe,changes,recall,input,inspect
+```
+
+The foreground command prints a loopback WSS endpoint and temporary TLS
+principal. Pass both to `axon enroll studio URL SERVER_PIN` over a trusted
+channel. Use a protected port forward for a remote agent. Only the approved
+agent key can authenticate. The lease closes after 15 minutes or when the
+owner stops the command. The scoped listener has no terminal or owner mount.
+Treat input as authority to operate applications with the desktop user's
+privileges, including opening a terminal. A separate OS account or VM is
+appropriate for untrusted agents.
+
+| Grant | Methods and limits |
+| --- | --- |
+| observe | snapshot, observe and region in source pixels up to 400,000 pixels |
+| changes | changes and wait-for-change with a revision and a 30-second timeout |
+| recall | Read recent frames since approval while sampling or viewing native video |
+| input | pointer, click, keyboard, type, scroll and hotkey. Printable ASCII, tab and newline for text |
+| inspect | windows and inspect return bounded AT-SPI elements. Focus and activate also require input |
+| supervise | Paired browser can see the current controller, pause, resume or revoke. Takeover also requires interactive control |
+
+Each right is optional. `desktop.permissions` reports the caller's current
+rights. For an enrolled browser, grant each independently with
+`locus desktop "$DEVICE" --mode supervise`, `--mode recall` and either
+`--mode view` or `--mode control` as needed. Use `no-<right>` to remove one
+optional right. Watch-only members cannot receive input.
+
+Open Desktop in App2 and choose View only to monitor without interrupting.
+Pause stops further input while keeping observation available. Revoke agent
+withdraws that controller's automation and observation rights. Take over also
+connects the authorized browser as controller. A live human controller blocks
+new automation input. Independently granted observers can still see the screen.
+Recent frames temporarily replaces the live picture. Close it to return.
+
+On Linux, automation requires a native X11 display with XTest. Launch one
+Locus process and the target applications inside each `plexus-desktop/virtual-display PROGRAM [ARGS...]`
+session. Each gets its own authenticated display and private accessibility
+bus. Use a unique Locus data directory per session. This isolates graphics
+and accessibility only. Processes still share their Unix user's files.
+The launcher expects Xtigervnc, dbus-run-session, and AT-SPI helpers under
+`/usr/libexec`. Semantic calls use system Python 3 with PyGObject, Atspi 2
+and python-xlib. Select a window by passing its ID to `desktop focus --id ID`.
+Title and PID must identify a unique visible window. Reinspect after UI changes.
+Password nodes are skipped. Screenshots and other labels can contain secrets.
+
+After building the relay test fixtures, generated browser client and Axon,
+run the supervised editor test with GTK 3, Chromium and Pillow installed.
+
+```sh
+AXON_BIN=/path/to/axon/target/debug/axon MENGER_LAYERS_ROOT=/path/to/menger-layers \
+  CHAT_TEST_XVNC=/path/to/Xtigervnc plexus-desktop/check-observations --agent
+```
+
 ### Checking the contract
 
 From the relay workspace, build the workspace, check service and generated browser client as in `check/run.sh`. Then run the following commands. The first two inspect the paired schema without granting access. The last runs the Rust clients and a paired browser against a disposable X display. It requires Chromium and Xtigervnc.
