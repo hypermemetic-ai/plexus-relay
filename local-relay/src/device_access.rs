@@ -38,6 +38,14 @@ pub mod devices {
             listed.unwrap_or(Ok(Vec::new())).map_err(failed)
         }
 
+        /// Machine-owner only. UTC, public device key, action and decision.
+        pub fn audit(&self) -> Result<Vec<String>, DeviceError> {
+            self.group.read(|db| {
+                let mut stmt = db.prepare("SELECT strftime('%Y-%m-%dT%H:%M:%SZ',at,'unixepoch'),principal,action,outcome FROM device_events ORDER BY seq DESC LIMIT 512")?;
+                stmt.query_map([], |r| Ok(format!("{}\t{}\t{}\t{}",r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect()
+            }).unwrap_or(Ok(Vec::new())).map_err(failed)
+        }
+
         /// Change the permission checked when a device starts or controls a terminal.
         pub fn watch_only(&self, device: String, enabled: bool) -> Result<(), DeviceError> {
             let principal = self.principal(&device)?;
@@ -275,6 +283,42 @@ mod tests {
     use plexus_mls::{endpoint::Endpoint, rusqlite::Connection, wire};
     use std::sync::Arc;
 
+    #[test]
+    fn audit_is_bounded_and_transactional() {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::store::schema(&db).unwrap();
+        db.execute("INSERT INTO devices VALUES('test',X'ff',0)", [])
+            .unwrap();
+        {
+            let tx = db.transaction().unwrap();
+            tx.execute("DELETE FROM devices", []).unwrap();
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM device_events", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        for _ in 0..520 {
+            db.execute("UPDATE devices SET watch_only=NOT watch_only", [])
+                .unwrap();
+        }
+        db.execute("DELETE FROM devices", []).unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM device_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 512);
+        assert_eq!(
+            db.query_row(
+                "SELECT outcome FROM device_events ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "revoked"
+        );
+    }
+
     #[tokio::test]
     async fn device_channels_cannot_reach_machine_administration() {
         let (near, far) = plexus::pair();
@@ -289,7 +333,7 @@ mod tests {
                 .get(),
             "[]"
         );
-        for method in ["list", "watch-only", "desktop", "remove"] {
+        for method in ["audit", "list", "watch-only", "desktop", "remove"] {
             let error = conn
                 .call(&format!("devices.{method}"), serde_json::json!({}))
                 .await

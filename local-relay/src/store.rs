@@ -39,6 +39,24 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS devices (
             principal TEXT PRIMARY KEY, identity BLOB NOT NULL, watch_only INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS device_events (
+            seq INTEGER PRIMARY KEY, at INTEGER NOT NULL DEFAULT (unixepoch()),
+            principal TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS bound_device_events AFTER INSERT ON device_events BEGIN
+            DELETE FROM device_events WHERE seq <= NEW.seq - 512;
+        END;
+        CREATE TRIGGER IF NOT EXISTS record_device AFTER INSERT ON devices BEGIN
+            INSERT INTO device_events(principal,action,outcome) VALUES (NEW.principal,'register','allowed');
+        END;
+        CREATE TRIGGER IF NOT EXISTS retire_device AFTER DELETE ON devices BEGIN
+            INSERT INTO device_events(principal,action,outcome) VALUES (OLD.principal,'remove','revoked');
+        END;
+        CREATE TRIGGER IF NOT EXISTS permission_device AFTER UPDATE OF watch_only ON devices
+        WHEN OLD.watch_only <> NEW.watch_only BEGIN
+            INSERT INTO device_events(principal,action,outcome)
+                VALUES (NEW.principal,'input',CASE WHEN NEW.watch_only THEN 'denied' ELSE 'allowed' END);
+        END;
         CREATE TABLE IF NOT EXISTS gaps (missing_from INTEGER PRIMARY KEY, first INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS imported (singleton INTEGER PRIMARY KEY CHECK(singleton=1), at INTEGER NOT NULL);
         -- PASSKEY-4: the nonces issued, each used once; a first pairing

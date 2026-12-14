@@ -299,6 +299,20 @@ test("named local approvals register separate passkeys and survive removal of th
   await awaitEntry(f,name,0,"RLJ1");
   assert.equal(await attempt, "rejected");
   assert.deepEqual(await devices(f,name), [second + "\tPhone"]);
+  const audit = async () => (await run(join(bin,"relay"),["audit","--data",dir,"--key-file",join(dir,"local.key")])).stdout;
+  const before = await audit();
+  for (const key of [first,second]) {
+    assert.ok(before.includes(key+"\tregister\tallowed"));
+    assert.ok(before.includes(key+"\tsession\tallowed"));
+  }
+  assert.ok(before.includes(first+"\tremove\trevoked"));
+  for (const line of before.trim().split("\n")) {
+    assert.match(line,/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\tkey:[a-f0-9]{64}\t(register|session|remove)\t(allowed|revoked|denied)$/);
+  }
+  await f.killLocal(name);
+  await f.startLocal(name);
+  await deadline((async()=>{ for (;;) { try { await devices(f,name); return; } catch (error) { if (!error.stderr?.includes("Connection refused")) throw error; await new Promise(r=>setTimeout(r,50)); } } })(),"owner socket ready",3000);
+  assert.equal(await audit(),before);
 });
 
 test("App2 upgrades a shared-passkey group without displacing its current browser", {timeout:60000}, async t => {

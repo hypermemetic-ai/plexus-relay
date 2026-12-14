@@ -19,7 +19,7 @@ relay card [--destination NAME]
 relay run PROGRAM [--cwd DIR] [--destination NAME]
 relay join SESSION [--after OFFSET] [--destination NAME]
 relay approve-join [--data DIR]
-relay devices [--destination NAME]
+relay devices | audit [--destination NAME]
 relay watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
 relay desktop [DEVICE] [--mode off|view|control|admin] [--destination NAME]
 All commands accept --data DIR and --key-file FILE.";
@@ -72,7 +72,7 @@ async fn main() -> io::Result<()> {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
         }
-        "" | "pair" | "devices" | "card" | "approve-join" => String::new(),
+        "" | "pair" | "audit" | "devices" | "card" | "approve-join" => String::new(),
         _ => return Err(usage()),
     };
     let mut options = HashMap::new();
@@ -158,6 +158,15 @@ async fn main() -> io::Result<()> {
                     .transpose()?
                     .or((command == "run").then_some(0));
                 return terminal_cli::join(&client, &id, after).await;
+            }
+            "audit" => {
+                for entry in Devices::client(conn)
+                    .audit()
+                    .await
+                    .map_err(io::Error::other)?
+                {
+                    println!("{entry}");
+                }
             }
             "devices" => {
                 for device in Devices::client(conn)

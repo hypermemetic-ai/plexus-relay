@@ -292,7 +292,22 @@ pub(crate) fn serve_device(
     link: Link,
 ) -> Option<impl std::future::Future<Output = io::Result<()>> + Send + 'static> {
     let principal = link.principal;
-    device_access::writable(group, &principal)?;
+    // Record the decision in the same statement that reads membership.
+    // Only the MLS-authenticated key enters the log, never a supplied label.
+    let allowed = group
+        .read(|db| {
+            db.query_row(
+                "INSERT INTO device_events(principal,action,outcome)
+            VALUES(?1,'session',CASE WHEN EXISTS(SELECT 1 FROM devices WHERE principal=?1)
+            THEN 'allowed' ELSE 'denied' END) RETURNING outcome='allowed'",
+                [&principal],
+                |r| r.get::<_, bool>(0),
+            )
+        })?
+        .ok()?;
+    if !allowed {
+        return None;
+    }
     let group = group.clone();
     let device = principal.clone();
     let (lifetime, closed) = tokio::sync::watch::channel(());
