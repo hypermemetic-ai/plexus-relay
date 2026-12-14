@@ -1,11 +1,12 @@
 //! One live peer per daemon. Only the authenticated MLS session can signal it.
 //! The owner supplies a private, clipboard-disabled RFB 3.8 server on desktop.sock.
+mod video;
 use crate::Group;
 use futures::{SinkExt, StreamExt};
 use plexus::bytes::Bytes;
 use plexus::{Channel, Transport};
 use plexus_transport_webrtc::{
-    RTCConfiguration, RTCIceServer, RTCIceTransportPolicy, raw_listener,
+    RTCConfiguration, RTCIceServer, RTCIceTransportPolicy, Video, raw_listener,
 };
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -217,11 +218,27 @@ pub mod desktop {
                 .map_err(|_| DesktopError::Unavailable)?;
             let config = configuration(&path.with_file_name("desktop-ice.json"))
                 .map_err(|_| DesktopError::Unavailable)?;
+            let native = sdp.lines().any(|line| line.starts_with("m=video "));
+            if native && !std::path::Path::new("/usr/bin/ffmpeg").is_file() {
+                return Err(DesktopError::Unavailable);
+            }
+            let label = if native { "desktop-input/1" } else { "rfb" };
             let (listener, offers) =
-                raw_listener(&ctx.principal, config, "rfb").map_err(|_| DesktopError::Denied)?;
-            let answers = offers
-                .submit(&ctx.principal, sdp)
-                .map_err(|_| DesktopError::InvalidOffer)?;
+                raw_listener(&ctx.principal, config, label).map_err(|_| DesktopError::Denied)?;
+            let (answers, video) = if native {
+                let (answers, video) = offers
+                    .submit_video(&ctx.principal, sdp)
+                    .map_err(|_| DesktopError::InvalidOffer)?;
+                (answers.boxed(), Some(video))
+            } else {
+                (
+                    offers
+                        .submit(&ctx.principal, sdp)
+                        .map_err(|_| DesktopError::InvalidOffer)?
+                        .boxed(),
+                    None,
+                )
+            };
             let mut closed = ctx.closed.clone();
             let (tx, rx) = mpsc::channel(1);
             tokio::spawn(async move {
@@ -236,7 +253,7 @@ pub mod desktop {
                 };
                 let service = async {
                     if let Ok(link) = listener.link().await {
-                        let _ = source.serve(link.channel, control).await;
+                        let _ = source.serve(link.channel, control, video).await;
                     }
                 };
                 tokio::select! {
@@ -285,10 +302,10 @@ impl Source {
         }
     }
 
-    async fn serve(self, dc: Channel, control: bool) -> anyhow::Result<()> {
+    async fn serve(self, dc: Channel, control: bool, video: Option<Video>) -> anyhow::Result<()> {
         let provider = match self {
             Self::Socket(path) => {
-                return bridge(dc, UnixStream::connect(path).await?, control).await;
+                return bridge(dc, UnixStream::connect(path).await?, control, video).await;
             }
             Self::Wayland(provider) => provider,
         };
@@ -327,36 +344,113 @@ impl Source {
             }
         };
         let socket = timeout(Duration::from_secs(60), ready).await??;
-        bridge(dc, socket, control).await
+        bridge(dc, socket, control, video).await
     }
 }
 
-async fn bridge(dc: Channel, socket: UnixStream, control: bool) -> anyhow::Result<()> {
+// Opt-in, local summaries only. Measure the blocked await at the boundary,
+// never the time spent waiting for the next user action or screen change.
+struct Meter {
+    path: &'static str,
+    start: std::time::Instant,
+    bytes: usize,
+    writes: usize,
+    blocked: Duration,
+    longest: Duration,
+}
+
+impl Meter {
+    fn new(path: &'static str) -> Self {
+        Self {
+            path,
+            start: std::time::Instant::now(),
+            bytes: 0,
+            writes: 0,
+            blocked: Duration::ZERO,
+            longest: Duration::ZERO,
+        }
+    }
+    fn record(&mut self, bytes: usize, elapsed: Duration) {
+        self.bytes += bytes;
+        self.writes += 1;
+        self.blocked += elapsed;
+        self.longest = self.longest.max(elapsed);
+        if self.start.elapsed() >= Duration::from_secs(5) {
+            self.report();
+            *self = Self::new(self.path);
+        }
+    }
+    fn report(&mut self) {
+        if self.writes == 0 {
+            return;
+        }
+        eprintln!(
+            "desktop_stats path={} window_ms={} bytes={} writes={} wait_us={} max_wait_us={}",
+            self.path,
+            self.start.elapsed().as_millis(),
+            self.bytes,
+            self.writes,
+            self.blocked.as_micros(),
+            self.longest.as_micros()
+        );
+        self.writes = 0;
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.report();
+    }
+}
+
+async fn bridge(
+    dc: Channel,
+    socket: UnixStream,
+    control: bool,
+    video: Option<Video>,
+) -> anyhow::Result<()> {
+    if let Some(track) = video {
+        return video::run(dc, socket, control, track).await;
+    }
     let Channel {
         mut send,
         mut receive,
         ..
     } = dc;
     let (mut screen, mut input) = socket.into_split();
+    let measure = std::env::var("RELAY_DESKTOP_STATS").as_deref() == Ok("1");
     let display = async {
+        let mut meter = measure.then(|| Meter::new("screen_enqueue"));
         let mut buf = [0; 16384];
         loop {
             let n = screen.read(&mut buf).await?;
             if n == 0 {
                 return Ok(());
             }
+            let start = meter.as_ref().map(|_| std::time::Instant::now());
             timeout(
                 Duration::from_secs(5),
                 send.send(Bytes::copy_from_slice(&buf[..n])),
             )
             .await??;
+            if let (Some(m), Some(t)) = (&mut meter, start) {
+                m.record(n, t.elapsed());
+            }
         }
     };
     let keyboard = async {
+        let mut meter = measure.then(|| Meter::new("rfb_write"));
         let mut filter = Input::default();
         while let Some(frame) = receive.next().await {
             let data = filter.accept(&frame?, control)?;
+            if data.is_empty() {
+                continue;
+            }
+            let start = meter.as_ref().map(|_| std::time::Instant::now());
             timeout(Duration::from_secs(5), input.write_all(data)).await??;
+            if let (Some(m), Some(t)) = (&mut meter, start) {
+                m.record(data.len(), t.elapsed());
+            }
         }
         Ok(())
     };

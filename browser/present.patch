@@ -1,0 +1,9 @@
+diff --git a/core/display.js b/core/display.js
+--- a/core/display.js
++++ b/core/display.js
+@@ -289,4 +289,5 @@ export default class Display {
+                 this._targetCtx.drawImage(this._backbuffer,
+                                           x, y, w, h,
+                                           vx, vy, w, h);
++                this._target.dispatchEvent(new Event("rfb-draw", { bubbles: true }));
+             }

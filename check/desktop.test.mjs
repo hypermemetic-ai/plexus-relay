@@ -14,7 +14,8 @@ import { fixture } from "./fixture.mjs";
 
 const relay = resolve(process.env.RELAY_BUILD_TARGET ?? resolve(import.meta.dirname, "../target"), "debug/relay");
 
-for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + route, {timeout:45000}, async t => {
+for (const native of [true, false])
+for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS desktop revocation over " + route, {timeout:45000}, async t => {
   const f = await fixture(t);
   const token = await f.local("laptop", true, "live");
   const dir = f.localDir("laptop");
@@ -31,7 +32,7 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
     [...args, "--data", dir, "--key-file", join(dir,"local.key")]);
   const {page, pair} = await f.device("laptop");
   await pair(token);
-  await page.evaluate(async rtc => {
+  await page.evaluate(async ({rtc,native}) => {
     window.session = await device.connect();
     const {openPairedDesktop} = await import("/desktop.js");
     const create = RTCPeerConnection.prototype.createDataChannel;
@@ -40,9 +41,9 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
       return window.wire = create.apply(this, args);
     };
     window.start = async mode => {
-      window.live = await openPairedDesktop(document.body, session, {mode, rtc});
+      window.live = await openPairedDesktop(document.body, session, {mode, rtc, native});
     };
-  }, rtc);
+  }, {rtc,native});
   const id = (await owner("devices")).stdout.trim();
   async function verifyRoute() {
     const types = await page.evaluate(async () => {
@@ -88,6 +89,12 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
   await page.evaluate(async () => (await session.desktop()).revoke());
   assert.deepEqual(await access(), {device:id,permission:"off"});
   const keys = [];
+  let marker = 0;
+  const pixel = red => {
+    const edge = native ? 32 : 1;
+    return Buffer.concat([Buffer.from([0,0,0,1, 0,0,0,0,0,edge,0,edge, 0,0,0,0]),
+      Buffer.alloc(edge*edge*4, Buffer.from([red,red,red,0]))]);
+  };
   const sockets = [];
   const server = createServer(socket => {
     sockets.push(socket);
@@ -110,9 +117,17 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
         if (handshake.length) socket.write(Buffer.from(handshake.shift()[1]));
         else if (type === 3 && !sent) {
           sent = true;
-          socket.write(Buffer.from([0,0,0,1, 0,0,0,0,0,1,0,1, 0,0,0,0, 255,0,0,0]));
+          socket.write(pixel(255));
         } else if (type === 4 && pending[1]) {
-          keys.push(String.fromCodePoint(pending.readUInt32BE(4)));
+          const key = String.fromCodePoint(pending.readUInt32BE(4));
+          if (key === "x") {
+            const value = ++marker;
+            const shade = native ? (value%2 ? 32 : 128) : value;
+            if (value === 1) {
+              socket.write(pixel(200)); // unrelated redraw before the requested marker
+              setTimeout(() => socket.write(pixel(shade)), 100);
+            } else socket.write(pixel(shade));
+          } else keys.push(key);
         }
         pending = pending.subarray(n);
       }
@@ -123,6 +138,10 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
   t.after(() => { for (const s of sockets) s.destroy(); server.close(); });
   const open = async mode => {
     await page.evaluate(mode => start(mode),mode);
+    if (native) {
+      await page.waitForFunction(() => document.querySelector("video")?.videoWidth === 32);
+      return;
+    }
     await page.waitForFunction(() => document.querySelector("canvas")?.getContext("2d")
       .getImageData(0,0,1,1).data[0] === 255);
   };
@@ -163,7 +182,57 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
       assert.equal(sealed.includes(text), false);
     }
   }
-  await page.locator("canvas").focus();
+  await page.locator(native ? "video" : "canvas").focus();
+  await t.test("time keydown to matching canvas draw", { timeout: 12000 }, async () => {
+    await page.evaluate(() => {
+      window.reports = [];
+      window.stopStats = live.diagnostics(row => reports.push(row));
+    });
+    const times = [];
+    for (let n = 1; n <= 31; n++) {
+      await page.evaluate(expected => {
+        const video = document.querySelector("video");
+        const canvas = video || document.querySelector("canvas");
+        const probe = video ? document.createElement("canvas") : canvas;
+        window.response = new Promise(resolve => {
+          canvas.addEventListener("keydown", () => {
+            const start = performance.now();
+            const draw = () => {
+              const ctx = probe.getContext("2d");
+              if (video) ctx.drawImage(video,0,0);
+              const value = ctx.getImageData(0,0,1,1).data[0];
+              if (video && Math.abs(value - (expected%2 ? 32 : 128)) > 8) {
+                video.requestVideoFrameCallback(draw);
+                return;
+              }
+              if (!video && value !== expected) return;
+              canvas.removeEventListener("rfb-draw", draw);
+              resolve(performance.now() - start);
+            };
+            if (video) video.requestVideoFrameCallback(draw);
+            else canvas.addEventListener("rfb-draw", draw);
+          }, {once:true, capture:true});
+        });
+      }, n);
+      await page.keyboard.press("x");
+      const elapsed = await page.evaluate(() => response);
+      if (n === 1) assert.ok(elapsed >= 99);
+      else times.push(elapsed);
+    }
+    times.sort((a,b) => a-b);
+    const quantile = p => times[Math.ceil(times.length*p)-1].toFixed(1);
+    t.diagnostic(route+" keydown to matching draw, "+times.length+" samples, median "+quantile(.5)+" ms, p95 "+quantile(.95)+" ms");
+    await page.waitForFunction(() => reports.some(row => row.samples && row.drawsPerSec));
+    const report = await page.evaluate(() => { stopStats(); return reports[0]; });
+    assert.equal(report.route, route === "relay" ? "TURN" : "Direct");
+    if (native) {
+      assert.ok(report.video.decoded > 0 && report.video.bytes > 0);
+      delete report.video;
+    }
+    assert.deepEqual(Object.keys(report).sort(), ["drawsPerSec","inputQueueBytes","mbps","medianMs","p95Ms","route","rttMs","samples","waitingMs"]);
+    assert.ok(report.p95Ms >= report.medianMs);
+    await page.evaluate(() => { window.recorded = reports.length; });
+  });
   await page.keyboard.press("K");
   await t.test("a K reaches the fixture once", {timeout:3000}, async () => {
     while (!keys.includes("K")) await once(sockets[0], "data");
@@ -176,11 +245,20 @@ for (const route of ["direct", "relay"]) test("MLS desktop revocation over " + r
   assert.equal(await page.evaluate(async () => (await session.echo.say("still here")).text), "still here");
   await assert.rejects(open("control"), /denied/i);
   await open("view");
+  const log = await readFile(join(dir, "daemon.log"), "utf8");
+  for (const path of native ? ["vp8_encode","video_send","input_write"] : ["screen_enqueue", "rfb_write"]) {
+    const line = log.split("\n").find(l => l.startsWith("desktop_stats path=" + path));
+    assert.match(line, /^desktop_stats path=[a-z0-9_]+ window_ms=\d+ bytes=\d+ writes=\d+ wait_us=\d+ max_wait_us=\d+$/);
+    t.diagnostic(line);
+  }
   // Ignore noVNC's viewOnly flag and try a raw keydown on the wire.
   await page.evaluate(() => wire.send(Uint8Array.of(4,1,0,0,0,0,0,76)));
   await page.waitForFunction(() => live.ended.aborted);
   assert.deepEqual(keys, ["K"]);
   await open("view");
+  await page.evaluate(() => { window.viewStats = []; live.diagnostics(row => viewStats.push(row)); });
+  await page.waitForFunction(() => viewStats.length === 1);
+  assert.ok(await page.evaluate(() => reports.length === recorded && !viewStats[0].samples));
   const closed = once(sockets.at(-1), "close");
   await page.evaluate(() => session.close());
   await closed;

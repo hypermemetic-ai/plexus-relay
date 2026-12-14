@@ -106,7 +106,7 @@ export async function fixture(t) {
       "--server-key",service.key,"--user",person,"--destination",name,"--url",service.door,
       ...(confirm ? ["--confirm"] : [])],
       join(path,"daemon.log"), {stdin: confirm ? "pipe" : "ignore", env: traceEcho
-        ? {...process.env, RELAY_CHECK_ECHO_EVENTS:echoEvents(name), ...(traceEcho === "live" ? {RELAY_CHECK_LIVE_ECHO:"1"} : {})} : process.env});
+        ? {...process.env, RELAY_CHECK_ECHO_EVENTS:echoEvents(name), ...(traceEcho === "live" ? {RELAY_CHECK_LIVE_ECHO:"1", RELAY_DESKTOP_STATS:"1"} : {})} : process.env});
     daemons.set(name, child);
     return child;
   }

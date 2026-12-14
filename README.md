@@ -51,6 +51,14 @@ On the node, run `relay desktop`. If several nodes are running, select one with 
 
 To start a provider on demand, set `RELAY_DESKTOP_PROVIDER` to the absolute path of w0vncserver in the graphical user’s node service. The node starts it after the authorized WebRTC channel connects. A private socket carries the screen and input. The provider stops with the session. The operating system can prompt for approval. A locally supplied `desktop.sock` takes precedence and its owner manages its lifetime.
 
+### Native desktop video
+
+The native path needs `/usr/bin/ffmpeg` with the `libvpx` VP8 encoder on the node. The provider sends raw screen rectangles on its private socket. The node keeps one current image, encodes changed images at up to 60 fps with a 4 Mbps target, and periodically refreshes an idle image. The browser receives an encrypted video track. Only key and pointer packets use the ordered data channel. View-only connections reject both. Closing the MLS stream, withdrawing access or closing the peer stops capture and encoding. Older clients can still request the data-only RFB protocol.
+
+For a local diagnostic run, set `RELAY_DESKTOP_STATS=1` in the node environment before starting the test host. Summary lines show bytes, write counts, total and maximum elapsed microseconds per operation over each active window and at disconnect. The native stages are `input_write`, `vp8_encode` (including transfer to FFmpeg) and `video_send` (delivery to the local WebRTC stack). The previous path records `screen_enqueue` and `rfb_write`. These are local timings. They omit key values, pointer positions, peer addresses and screen data.
+
+Run `node --test check/desktop.test.mjs` after building the browser and the check-service, relay and check-turn binaries as in `check/run.sh`. The fixture sends a known input to a synthetic screen, then waits for its matching colour in Chromium. It tests direct and forced TURN routes, guards against an unrelated early redraw and exercises revocation for both protocols.
+
 ## Call the machine from the paired page
 
 After pairing, open a local session on the device. The browser build generates `EchoClient` from the local server's IR. The session checks the server's Plexus hello against that interface hash.
