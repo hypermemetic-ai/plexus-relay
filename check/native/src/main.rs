@@ -60,10 +60,8 @@ fn main() -> Result<()> {
     ensure!(win.get_mouse_down(MouseButton::Left), "click missing");
     input.pointer(x, y, 0)?;
     paint(&mut win, marker, 10)?;
-    ensure!(
-        !win.get_mouse_down(MouseButton::Left) && (cfg!(target_os = "linux") || win.is_active()),
-        "release or focus missing"
-    );
+    ensure!(!win.get_mouse_down(MouseButton::Left), "release missing");
+    // minifb 0.28 inverts the Cocoa active flag. Verify focus by observing K below.
     input.key(0x6b, true)?;
     paint(&mut win, marker, 10)?;
     ensure!(win.is_key_down(Key::K), "K keydown missing");
