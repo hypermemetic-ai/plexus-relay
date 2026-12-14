@@ -274,11 +274,11 @@ export function joinRecord(nonce: Uint8Array, keyPackage: Uint8Array, credential
 }
 
 /** The passkey's assertion over a challenge: a touch, user verified. */
-export async function assertJoin(challenged: Challenged, statement: Uint8Array) {
-  const credential = await navigator.credentials.get({ publicKey: {
-    challenge: await challenge("machine-join", statement),
+export async function assertJoin(challenged: Challenged, statement: Uint8Array, approval?: {id:string; secret:string}) {
+  const credential = await navigator.credentials.get({ mediation: "required", publicKey: {
+    challenge: await challenge("machine-join", approval ? concat(statement, decode(approval.secret)) : statement),
     rpId: location.hostname,
-    allowCredentials: [{ type: "public-key", id: challenged.credentialId }],
+    allowCredentials: [{ type: "public-key", id: approval ? decode(approval.id) : challenged.credentialId }],
     userVerification: "required",
     timeout: Math.max(1000, Math.min(120000, challenged.expires * 1000 - Date.now())),
   }});
