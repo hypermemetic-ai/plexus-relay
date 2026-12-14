@@ -9,7 +9,7 @@ import { openDataChannel, leasedAnswer } from "./webrtc.js";
 export async function openDesktop(target, { mode, exchange, signal, rtc = {}, native = false }) {
   if (mode !== "control" && mode !== "view") throw Error("Invalid desktop mode");
   const request = crypto.randomUUID();
-  let wire;
+  let wire, setFit;
   const video = native ? document.createElement("video") : null;
   const live = await openDataChannel({
     label: native ? "desktop-input/1" : "rfb", rtc, signal, timeout: 80000,
@@ -46,6 +46,7 @@ export async function openDesktop(target, { mode, exchange, signal, rtc = {}, na
       const display = new RFB(target, channel);
       display.viewOnly = mode === "view";
       display.scaleViewport = true;
+      setFit = fit => { display.scaleViewport = fit; };
       display.addEventListener("disconnect", () => close(Error("Desktop disconnected")), { signal: ended });
       ended.addEventListener("abort", () => {
         // Release the mouseup proxy before the dialog disappears.
@@ -55,7 +56,7 @@ export async function openDesktop(target, { mode, exchange, signal, rtc = {}, na
       return new Promise(resolve => display.addEventListener("connect", resolve, { once: true, signal: ended }));
     },
   });
-  return { ...live, diagnostics: diagnostics(target, wire, live, mode === "control") };
+  return { ...live, setFit, diagnostics: diagnostics(target, wire, live, mode === "control") };
 }
 
 export async function openPairedDesktop(target, session, { mode, signal, native = false } = {}) {
@@ -126,6 +127,7 @@ function diagnostics(target, channel, live, control) {
       }
       report({
         ...link,
+        ...(video && link.video ? {video:{...link.video,width:video.videoWidth,height:video.videoHeight}} : {}),
         drawsPerSec: Math.round(draws * 1000 / elapsed),
         mbps: bytes == null ? null : Math.round(bytes * 8 / elapsed / 10) / 100,
         inputQueueBytes: channel.bufferedAmount,
