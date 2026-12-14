@@ -89,6 +89,33 @@ pub(crate) fn verifier(origin: &str) -> io::Result<Verifier> {
     })
 }
 
+/// A host requiring attestation must never silently start accepting ordinary
+/// credentials because the CLI and daemon inherited different environments.
+pub(crate) fn enforce_policy(db: &Connection, hardware: bool) -> io::Result<()> {
+    if hardware {
+        if db
+            .execute("INSERT OR IGNORE INTO hardware_only VALUES(1)", [])
+            .map_err(storage)?
+            == 1
+        {
+            db.execute("DELETE FROM pending_pairing", [])
+                .map_err(storage)?;
+        }
+        db.execute("INSERT OR IGNORE INTO local_approval_only VALUES(1)", [])
+            .map_err(storage)?;
+    } else if db
+        .query_row("SELECT EXISTS(SELECT 1 FROM hardware_only)", [], |r| {
+            r.get::<_, bool>(0)
+        })
+        .map_err(storage)?
+    {
+        return Err(io::Error::other(
+            "Restore LAYERS_ATTESTATION_POLICY before enrollment",
+        ));
+    }
+    Ok(())
+}
+
 /// The enrolled passkey as `pairing.credential` keeps it: PASSKEY-2's
 /// `Enrolled` as JSON, or what an earlier build kept (webauthn-rs-core's
 /// `Credential` as JSON).
@@ -197,6 +224,7 @@ pub(crate) fn issue_for(
             (random()?.to_vec(), key.to_vec())
         }
     };
+    enforce_policy(&tx, verifier.requires_attestation())?;
     let fingerprint = Sha256::digest(&mls_key);
     let secret = random()?;
     let expires = store::now() + TTL_SECONDS;
@@ -403,6 +431,7 @@ fn pair(keep: &mut Keep<'_>, payload: &[u8], confirm: bool) -> io::Result<()> {
         return Ok(());
     }
     let verifier = verifier(&origin)?;
+    enforce_policy(keep.transaction(), verifier.requires_attestation())?;
     let enrollment = match enroll(keep.endpoint(), &verifier, &key, &group, payload, None) {
         Ok(enrollment) => enrollment,
         Err(e) => {
@@ -901,4 +930,21 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn required_attestation_survives_configuration_loss() {
+    let db = Connection::open_in_memory().unwrap();
+    store::schema(&db).unwrap();
+    enforce_policy(&db, false).unwrap();
+    enforce_policy(&db, true).unwrap();
+    assert!(enforce_policy(&db, false).is_err());
+    assert!(
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_approval_only)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
 }

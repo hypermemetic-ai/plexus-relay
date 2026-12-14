@@ -65,6 +65,7 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
             principal TEXT PRIMARY KEY, name TEXT NOT NULL, credential_id BLOB UNIQUE NOT NULL,
             credential BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS hardware_only (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
         CREATE TABLE IF NOT EXISTS local_approval_only (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
         CREATE TABLE IF NOT EXISTS join_approval (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), secret BLOB NOT NULL,

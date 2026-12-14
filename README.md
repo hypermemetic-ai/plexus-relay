@@ -270,3 +270,11 @@ menger-pair share KEY file < selected-document
 For a separate connection insert `--connection ID` after `share`. With the standalone CLI use `relay share KEY --mode file` and the same owner flags as the desktop command. In the browser open Desktop and choose Copy shared text or Download shared file. Files download as shared-item.bin. Each item is limited to 64 KiB and expires after two minutes. A new item replaces the previous one of the same kind. Removing or changing a grant clears pending items. The browser needs clipboard permission to copy text. The service consumes an item on receipt even if a local save fails.
 
 This is host-to-browser only. No remote path selection, automatic clipboard synchronization, or client-to-host upload is enabled.
+
+### Optional attested browser enrollment
+
+On an App2 Linux computer install a private policy at `~/.local/share/menger-app2/attestation.json` before pairing. For standalone hosts set `LAYERS_ATTESTATION_POLICY` to the same absolute file path in the daemon and enrollment commands. Use a new computer group for an all-attested roster. For an existing group review the current keys and retire any that lack the required assurance. This setting protects future registrations. It does not reverify existing members.
+
+The policy is a nonempty JSON array. Each row contains the independently verified authenticator model UUID in `aaguid` and a path in `ca_pem` to its trusted attestation root certificate, relative to the policy file. Maintain these roots and check vendor revocations separately. Restart the host with this policy before issuing codes. Each new browser must approve sharing its authenticator model and pass local user verification. Unlisted, syncable and unattested credentials are refused.
+
+Once required, losing the policy prevents the host from reopening the group. Back up the policy and certificates. Restore them to regain access. The attested credential authorizes enrollment. The browser still stores the separate MLS signing key under its device wrapping keys.

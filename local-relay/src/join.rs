@@ -108,7 +108,14 @@ pub fn approve(dir: &Path) -> io::Result<String> {
     getrandom::fill(&mut secret).map_err(|_| io::Error::other("random source unavailable"))?;
     let expires = store::now() + NONCE_TTL;
     let mut db = store::connect(dir)?;
-    let tx = db.transaction().map_err(storage)?;
+    let tx = db
+        .transaction_with_behavior(plexus_mls::rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    let origin: String = tx
+        .query_row("SELECT origin FROM pairing WHERE id=1", [], |r| r.get(0))
+        .map_err(storage)?;
+    let hardware = pairing::verifier(&origin)?.requires_attestation();
+    pairing::enforce_policy(&tx, hardware)?;
     tx.execute("INSERT OR IGNORE INTO local_approval_only VALUES(1)", [])
         .map_err(storage)?;
     tx.execute(
@@ -118,7 +125,7 @@ pub fn approve(dir: &Path) -> io::Result<String> {
     .map_err(storage)?;
     tx.commit().map_err(storage)?;
     Ok(
-        serde_json::json!({"secret":B64.encode(secret),"expires":expires,"card":card.encode()})
+        serde_json::json!({"secret":B64.encode(secret),"expires":expires,"card":card.encode(),"hardware":hardware})
             .to_string(),
     )
 }
@@ -424,6 +431,7 @@ pub(crate) fn fresh(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
     proof.extend_from_slice(&secret);
     let key = pairing::aes_key(&secret, &Sha256::digest(machine_key));
     let verifier = pairing::verifier(&origin)?;
+    pairing::enforce_policy(keep.transaction(), verifier.requires_attestation())?;
     let Ok(e) = pairing::enroll(
         keep.endpoint(),
         &verifier,
@@ -513,6 +521,9 @@ pub(crate) fn join(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
         return Ok(());
     }
     let verifier = pairing::verifier(&origin)?;
+    if verifier.requires_attestation() {
+        return Ok(());
+    }
     let asserted = match verifier.assert(
         &held,
         PURPOSE,

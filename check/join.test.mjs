@@ -363,3 +363,51 @@ test("App2 upgrades a shared-passkey group without displacing its current browse
   await deadline(c.page.evaluate(({card,secret})=>device.join(card,undefined,{name:"New",secret}), JSON.parse(stdout)), "host approval");
   assert.equal((await devices(f,name)).length,2);
 });
+
+test("hardware policy applies to first and additional keys", {timeout:35000}, async t=>{
+  const f=await fixture(t);
+  const name="existing";
+  const a=await f.device(name);
+  await a.page.evaluate(token=>device.pair(token,undefined,undefined,"Desk"),await f.local(name));
+  const {writeFile}=await import("node:fs/promises");
+  const policy=join(f.dir,"attestation.json");
+  await run("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-subj","/CN=Fixture",
+    "-keyout",join(f.dir,"fixture.key"),"-out",join(f.dir,"root.pem"),"-days","1"]);
+  const old=process.env.LAYERS_ATTESTATION_POLICY;
+  try {
+    process.env.LAYERS_ATTESTATION_POLICY=policy;
+    const grant=()=>run(join(bin,"relay"),["approve-join","--data",f.localDir(name)]);
+    await assert.rejects(grant());
+    await writeFile(policy,"[]");
+    await assert.rejects(grant());
+    await writeFile(policy,JSON.stringify([{aaguid:"de17429a-e545-42f4-bf15-06155ecc6d33",ca_pem:"root.pem"}]));
+    await f.killLocal(name);
+    await f.startLocal(name);
+    const approval=JSON.parse((await grant()).stdout);
+    assert.equal(approval.hardware,true);
+    const token=await f.local("new");
+    assert.equal(JSON.parse(decode(token.slice(7))).hardware,true);
+    for(const target of [name,"new"]){
+      const {page}=await f.device(target);
+      const outcome=await page.evaluate(async ({token,approval})=>{
+        let requested;
+        const create=navigator.credentials.create.bind(navigator.credentials);
+        navigator.credentials.create=o=>{requested=o.publicKey.attestation;return create(o)};
+        const signal=AbortSignal.timeout(3500);
+        try {
+          if (token) await device.pair(token,signal,undefined,"New");
+          else await device.join(approval.card,signal,{...approval,name:"Extra"});
+        } catch {}
+        return [requested,await device.joined()];
+      },target===name?{approval}:{token});
+      assert.deepEqual(outcome,["direct",false]);
+    }
+    assert.equal((await devices(f,name)).length,1);
+    assert.equal((await devices(f,"new")).length,0);
+    delete process.env.LAYERS_ATTESTATION_POLICY;
+    await assert.rejects(grant());
+  } finally {
+    if(old===undefined) delete process.env.LAYERS_ATTESTATION_POLICY;
+    else process.env.LAYERS_ATTESTATION_POLICY=old;
+  }
+});

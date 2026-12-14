@@ -154,6 +154,20 @@ impl LocalRelay {
         let [relay, key, user, destination] = &self.identity;
         store::check_identity(&state, relay, key, user, destination)?;
         let db = store::connect(&self.dir)?;
+        // Do not carry a pending software registration across a switch
+        // to attested enrollment. Reject loss of the required policy.
+        state.with(|keep| {
+            let tx = keep.transaction();
+            let origin = tx
+                .query_row("SELECT min(origin) FROM pairing", [], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .map_err(store::storage)?;
+            if let Some(origin) = origin {
+                pairing::enforce_policy(tx, pairing::verifier(&origin)?.requires_attestation())?;
+            }
+            Ok(())
+        })?;
         // An App2 host may already have a group created before named keys.
         // Retire the shared-passkey join on upgrade, before accepting traffic.
         // Keep existing leaves and make the decision survive a daemon restart.
