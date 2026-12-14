@@ -433,7 +433,7 @@ async fn silent_session_expires_and_the_same_key_replaces_it() {
     let alice = person(&url, ALICE).await;
     accept(&alice, NAME, LAPTOP).await;
     let mut group = f.paired(LAPTOP);
-    let local = f.local_process();
+    let mut local = f.local_process();
     connected(&alice, true).await;
     let eight = group.seal(&[8]);
     assert_eq!(send(&alice, &eight).await, 1);
@@ -465,6 +465,14 @@ async fn silent_session_expires_and_the_same_key_replaces_it() {
     .expect("silent open socket must expire within the probe interval and timeout");
     stop.send(()).unwrap();
     assert!(sending.await.unwrap() > 1);
+    // Expiring a silent network session does not evict a local writer.
+    // The stopped child still owns its data directory until it is reaped.
+    let lock = std::fs::File::open(f.local_dir(LAPTOP).join("lock")).unwrap();
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    local.kill().await.unwrap();
     let _replacement = f.local_process();
     connected(&alice, true).await;
     assert_eq!(send(&alice, &group.seal(&[9])).await, 2);
