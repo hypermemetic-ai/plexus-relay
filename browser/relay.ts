@@ -230,7 +230,7 @@ export async function openDevice(connection: Connection, user: string, destinati
   // relay, it asks for a challenge, refuses one the card's key did not
   // sign, answers it with a touch of the passkey the machine enrolled, and
   // joins on a Welcome from the card's key alone.
-  async function joinMachine(text: string, signal?: AbortSignal) {
+  async function joinMachine(text: string, signal?: AbortSignal, approval?: {id:string; secret:string}) {
     const card = parseCard(text);
     if (card.name !== destination) throw new Error("This card is for another destination");
     await store.lock("pair", async () => {
@@ -260,7 +260,7 @@ export async function openDevice(connection: Connection, user: string, destinati
       for await (const entry of watch(outbox.watch(from), until)) {
         const challenged = await openChallenge(entry.sealed, card, device.key);
         if (challenged && !answered) {
-          const proof = await assertJoin(challenged, joinStatement(challenged.nonce, device.key, card));
+          const proof = await assertJoin(challenged, joinStatement(challenged.nonce, device.key, card), approval);
           await relay.send(destination, joinRecord(challenged.nonce, device.package, proof.credentialId,
             proof.authenticatorData, proof.clientDataJSON, proof.signature));
           answered = true;

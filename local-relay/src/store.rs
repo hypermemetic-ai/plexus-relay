@@ -43,6 +43,10 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS imported (singleton INTEGER PRIMARY KEY CHECK(singleton=1), at INTEGER NOT NULL);
         -- PASSKEY-4: the nonces issued, each used once; a first pairing
         -- waiting for a keystroke at the machine (`--confirm`).
+        CREATE TABLE IF NOT EXISTS join_approval (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), secret BLOB NOT NULL,
+            credentials TEXT NOT NULL, expires INTEGER NOT NULL, group_id BLOB NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS join_nonces (
             nonce BLOB PRIMARY KEY, device_key BLOB NOT NULL, identity BLOB NOT NULL, expires INTEGER NOT NULL
         );

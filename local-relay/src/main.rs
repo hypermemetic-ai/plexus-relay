@@ -71,7 +71,7 @@ async fn main() -> io::Result<()> {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
         }
-        "" | "pair" | "devices" | "card" => String::new(),
+        "" | "pair" | "devices" | "card" | "approve-join" => String::new(),
         _ => return Err(usage()),
     };
     let mut options = HashMap::new();
@@ -130,6 +130,13 @@ async fn main() -> io::Result<()> {
             None => terminal_cli::running(&root)?,
         }
     };
+    if command == "approve-join" {
+        use std::io::Read;
+        let mut input = String::new();
+        io::stdin().take(262145).read_to_string(&mut input)?;
+        println!("{}", join::approve(&dir, &input)?);
+        return Ok(());
+    }
     if command == "card" {
         // The machine's public keys, for a further device to pin: no secret.
         println!("{}", join::card(&dir)?.encode());
