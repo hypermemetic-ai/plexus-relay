@@ -98,6 +98,9 @@ export async function openDevice(connection: Connection, user: string, destinati
   });
   const outbox = relay.outbox({ user, destination });
   const store = new DeviceStore(user, destination);
+  // Only an authenticated commit applied to the durable ratchet can signal
+  // removal. Socket errors and forged outbox rows are not membership changes.
+  const removed = new AbortController();
 
   async function joinWelcome(entry: Entry) {
     await store.run((endpoint, s) => {
@@ -448,7 +451,10 @@ export async function openDevice(connection: Connection, user: string, destinati
           return { result: { message }, message, save: true };
         });
         if (entry.offset > cursor) cursor = entry.offset;
-        if (opened && "removed" in opened) throw new Error("This device was removed by the machine");
+        if (opened && "removed" in opened) {
+          removed.abort();
+          throw new Error("This device was removed by the machine");
+        }
         if (opened) yield opened;
       }
     } catch (err) {
@@ -526,6 +532,10 @@ export async function openDevice(connection: Connection, user: string, destinati
 
   return {
     pair, send, flush, follow, connect, card, dropped, join: joinMachine,
+    removed: removed.signal,
+    principal: () => store.run((endpoint, state) => ({
+      result: state.joined ? "key:" + Array.from(endpoint().key(), b => b.toString(16).padStart(2,"0")).join("") : undefined,
+    })),
     pending: () => store.run((_endpoint, state) => ({ result: !!state.request })),
     joined: () => store.run((_endpoint, state) => ({ result: state.joined === true })),
     resumePair: (signal?: AbortSignal, shown?: (fingerprint: string) => void) =>
