@@ -254,7 +254,14 @@ fn prompt(label: &str) -> io::Result<String> {
 
 async fn setup_desktop(conn: plexus::Connection) -> io::Result<()> {
     let owner = Devices::client(conn);
-    let devices = owner.list().await.map_err(io::Error::other)?;
+    let mut devices = owner.list().await.map_err(io::Error::other)?;
+    // Named passkeys append a tab and display name. Only the verified key
+    // belongs in the matching code and the node's permission request.
+    for device in &mut devices {
+        if let Some(end) = device.find('\t') {
+            device.truncate(end);
+        }
+    }
     if devices.is_empty() {
         return Err(io::Error::other("Pair a device first."));
     }
