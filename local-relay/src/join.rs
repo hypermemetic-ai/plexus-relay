@@ -1,6 +1,5 @@
-//! A device joins with the original computer passkey or an account passkey
-//! approved locally for one join. An account assertion additionally covers
-//! the 32-byte secret sent inside the encrypted code envelope.
+//! Local one-use approval for a fresh device passkey, with legacy
+//! shared-passkey joins only until a named enrollment, approval or removal.
 //!
 //! The card is the machine's public keys, given to the new device by the
 //! machine or by a device already paired, never through the relay. The
@@ -11,6 +10,7 @@
 //! ask        "RLA1" || device_key[32] || identity[1..=255]
 //! challenge  "RLC1" || device_key[32] || nonce[32] || expires u64_be
 //!                   || u16_be len || credential_id || signature[64]
+//! fresh      "RLJ2" || nonce[32] || iv[12] || AES-GCM registration
 //! join       "RLJ1" || nonce[32] || u32_be len || key_package
 //!                   || u16_be len || credential_id || u32_be len || authenticator_data
 //!                   || u32_be len || client_data_json || u16_be len || signature
@@ -33,10 +33,12 @@ use plexus_mls::{
     Keep,
     rusqlite::{OptionalExtension, params},
 };
+use sha2::{Digest, Sha256};
 use std::{io, path::Path};
 
 pub const ASK: &[u8] = b"RLA1";
 pub const CHALLENGE: &[u8] = b"RLC1";
+pub const FRESH: &[u8] = b"RLJ2";
 pub const JOIN: &[u8] = b"RLJ1";
 /// What the machine's challenge signature begins with.
 pub const CHALLENGE_LABEL: &str = "simple-relay/challenge/1";
@@ -100,31 +102,25 @@ impl Card {
 /// Issue one local, group-bound approval. Only the host CLI can write
 /// this row. Its random secret travels inside the encrypted Menger key
 /// envelope, never in a relay message or on the command line.
-pub fn approve(dir: &Path, input: &str) -> io::Result<String> {
-    let invalid = || io::Error::other("invalid account passkeys");
-    if input.len() > 262144 {
-        return Err(invalid());
-    }
-    let records: Vec<String> = serde_json::from_str(input).map_err(|_| invalid())?;
-    if records.is_empty() || records.len() > 64 {
-        return Err(invalid());
-    }
-    let mut ids = Vec::new();
-    for raw in &records {
-        let key = pairing::enrolled(raw.as_bytes()).ok_or_else(invalid)?;
-        ids.push(B64.encode(key.credential_id));
-    }
+pub fn approve(dir: &Path) -> io::Result<String> {
     let card = card(dir)?;
     let mut secret = [0; 32];
     getrandom::fill(&mut secret).map_err(|_| io::Error::other("random source unavailable"))?;
     let expires = store::now() + NONCE_TTL;
-    store::connect(dir)?
-        .execute(
-            "INSERT OR REPLACE INTO join_approval VALUES(1,?1,?2,?3,?4)",
-            params![&secret[..], input, expires, card.group],
-        )
+    let mut db = store::connect(dir)?;
+    let tx = db.transaction().map_err(storage)?;
+    tx.execute("INSERT OR IGNORE INTO local_approval_only VALUES(1)", [])
         .map_err(storage)?;
-    Ok(serde_json::json!({"secret":B64.encode(secret),"ids":ids,"expires":expires,"card":card.encode()}).to_string())
+    tx.execute(
+        "INSERT OR REPLACE INTO join_approval VALUES(1,?1,?2,?3,?4)",
+        params![&secret[..], "fresh", expires, card.group],
+    )
+    .map_err(storage)?;
+    tx.commit().map_err(storage)?;
+    Ok(
+        serde_json::json!({"secret":B64.encode(secret),"expires":expires,"card":card.encode()})
+            .to_string(),
+    )
 }
 
 /// The card of the machine paired in `dir`, read from `mls.db`. Refused
@@ -397,6 +393,86 @@ pub(crate) fn ask(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
     keep.post(&challenge.encode())
 }
 
+/// The host verifies the signed challenge's nonce, both MLS keys, the group,
+/// the approval secret and the exact key package in the registration proof.
+/// Spend neither nonce nor approval until the member has actually been added.
+pub(crate) fn fresh(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
+    let Some((nonce, payload)) = bytes
+        .strip_prefix(FRESH)
+        .and_then(|b| b.split_first_chunk::<32>())
+    else {
+        return Ok(());
+    };
+    let Some((group, origin, credential)) = paired(keep)? else {
+        return Ok(());
+    };
+    let issued = keep.transaction().query_row(
+        "SELECT n.device_key,n.identity,a.secret FROM join_nonces n CROSS JOIN join_approval a
+         WHERE n.nonce=?1 AND n.expires>?2 AND a.expires>?2 AND a.group_id=?3 AND a.credentials='fresh'",
+        params![&nonce[..], store::now(), group],
+        |r| Ok((
+            r.get::<_, [u8; 32]>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, [u8; 32]>(2)?,
+        )),
+    ).optional().map_err(storage)?;
+    let Some((device_key, identity, secret)) = issued else {
+        return Ok(());
+    };
+    let machine_key = keep.endpoint().signature_key();
+    let mut proof = statement(nonce, &device_key, &machine_key, &group);
+    proof.extend_from_slice(&secret);
+    let key = pairing::aes_key(&secret, &Sha256::digest(machine_key));
+    let verifier = pairing::verifier(&origin)?;
+    let Ok(e) = pairing::enroll(
+        keep.endpoint(),
+        &verifier,
+        &key,
+        &group,
+        payload,
+        Some(&proof),
+    ) else {
+        return Ok(());
+    };
+    if e.name.is_none()
+        || e.identity != identity
+        || e.signing_key != device_key
+        || pairing::enrolled(&credential)
+            .is_none_or(|held| held.credential_id == e.enrolled.credential_id)
+    {
+        return Ok(());
+    }
+    let principal = plexus_mls::principal(&device_key);
+    let duplicate = keep
+        .transaction()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE principal=?1 OR identity=?2) OR
+         EXISTS(SELECT 1 FROM device_passkeys WHERE credential_id=?3)",
+            params![principal, identity, e.enrolled.credential_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .map_err(storage)?;
+    if duplicate
+        || keep
+            .endpoint()
+            .add(&identity, &device_key, &e.key_package)
+            .is_err()
+    {
+        return Ok(());
+    }
+    let tx = keep.transaction();
+    tx.execute("DELETE FROM join_approval", [])
+        .map_err(storage)?;
+    tx.execute("DELETE FROM join_nonces WHERE nonce=?1", [&nonce[..]])
+        .map_err(storage)?;
+    tx.execute(
+        "INSERT INTO devices(principal,identity,watch_only) VALUES(?1,?2,0)",
+        params![principal, identity],
+    )
+    .map_err(storage)?;
+    pairing::save_passkey(tx, &e)
+}
+
 /// A join: the assertion checked against the enrolled passkey over the
 /// nonce the machine issued for that key, which is then spent; the device
 /// committed, its Welcome queued after the commit, and its row written.
@@ -423,27 +499,18 @@ pub(crate) fn join(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
         return Ok(());
     };
     let machine_key = keep.endpoint().signature_key();
-    let mut signed = statement(&join.nonce, &device_key, &machine_key, &group);
-    let alternate = held.credential_id != join.credential_id;
-    if alternate {
-        let approval = keep.transaction().query_row(
-            "SELECT secret,credentials FROM join_approval WHERE singleton=1 AND group_id=?1 AND expires>?2",
-            params![&group, store::now()],
-            |r| Ok((r.get::<_, [u8;32]>(0)?, r.get::<_, String>(1)?)),
-        ).optional().map_err(storage)?;
-        let Some((secret, records)) = approval else {
-            return Ok(());
-        };
-        let keys: Vec<String> = serde_json::from_str(&records).map_err(storage)?;
-        let Some(key) = keys
-            .iter()
-            .filter_map(|s| pairing::enrolled(s.as_bytes()))
-            .find(|k| k.credential_id == join.credential_id)
-        else {
-            return Ok(());
-        };
-        held = key;
-        signed.extend_from_slice(&secret);
+    let signed = statement(&join.nonce, &device_key, &machine_key, &group);
+    if held.credential_id != join.credential_id
+        || keep
+            .transaction()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM local_approval_only)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(storage)?
+    {
+        return Ok(());
     }
     let verifier = pairing::verifier(&origin)?;
     let asserted = match verifier.assert(
@@ -472,17 +539,11 @@ pub(crate) fn join(keep: &mut Keep<'_>, bytes: &[u8]) -> io::Result<()> {
     held.backed_up = asserted.backed_up;
     let principal = plexus_mls::principal(&device_key);
     let tx = keep.transaction();
-    // Spend the approval atomically with the MLS add. Never replace the
-    // original passkey with the account credential.
-    tx.execute("DELETE FROM join_approval", [])
-        .map_err(storage)?;
-    if !alternate {
-        tx.execute(
-            "UPDATE pairing SET credential=?1",
-            [serde_json::to_vec(&held).map_err(io::Error::other)?],
-        )
-        .map_err(storage)?;
-    }
+    tx.execute(
+        "UPDATE pairing SET credential=?1",
+        [serde_json::to_vec(&held).map_err(io::Error::other)?],
+    )
+    .map_err(storage)?;
     tx.execute("DELETE FROM join_nonces WHERE nonce=?1", [&join.nonce[..]])
         .map_err(storage)?;
     tx.execute(
@@ -536,6 +597,13 @@ mod tests {
             key
         }
         include!("../tests/support/registration.rs");
+        pub(super) fn sealed(
+            token: &serde_json::Value,
+            prefix: &[u8],
+            plain: &serde_json::Value,
+        ) -> Vec<u8> {
+            seal(token, prefix, plain)
+        }
     }
     use registration::{Authenticator, passkey};
 
@@ -658,19 +726,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn account_join_requires_the_current_approval_and_keeps_the_original_key() {
+    async fn fresh_join_requires_one_current_approval_and_new_registration() {
         let dir = tempfile::tempdir().unwrap();
         let mut first = First::new(dir.path()).await;
-        let mut account = Authenticator::new(0x32, b"account");
-        let (object, client) = account.register(ORIGIN, &challenge(pairing::PURPOSE, b"fixture"));
-        let record = pairing::verifier(ORIGIN)
-            .unwrap()
-            .enrol(pairing::PURPOSE, b"fixture", &object, &client)
-            .unwrap();
-        let input = serde_json::to_string(&vec![serde_json::to_string(&record).unwrap()]).unwrap();
+        let account = Authenticator::new(0x32, b"local");
         let issue = || {
             let grant: serde_json::Value =
-                serde_json::from_str(&approve(dir.path(), &input).unwrap()).unwrap();
+                serde_json::from_str(&approve(dir.path()).unwrap()).unwrap();
             B64.decode(grant["secret"].as_str().unwrap()).unwrap()
         };
         let mut second = Endpoint::new(b"new").unwrap();
@@ -681,32 +743,34 @@ mod tests {
             &first.card.mls_key,
             &first.card.group,
         );
-        let mut proof = |secret: &[u8]| {
-            let signed = [base.as_slice(), secret].concat();
-            let (authenticator_data, client_data_json, signature) =
-                account.assert(ORIGIN, &challenge(PURPOSE, &signed));
-            Join {
-                nonce: ask.nonce,
-                key_package: second.key_package().unwrap(),
-                credential_id: account.id.clone(),
-                authenticator_data,
-                client_data_json,
-                signature,
-            }
-            .encode()
+        let fingerprint = B64.encode(Sha256::digest(first.card.mls_key));
+        let group = B64.encode(&first.card.group);
+        let package = second.key_package().unwrap();
+        let proof = |secret: &[u8], valid: bool| {
+            let signed = [base.as_slice(), if valid { secret } else { &[] }, &package].concat();
+            let (object, client) = account.register(ORIGIN, &challenge(PURPOSE, &signed));
+            registration::sealed(
+                &json!({"fingerprint":fingerprint,"group":group,"secret":B64.encode(secret)}),
+                &[FRESH, &ask.nonce].concat(),
+                &json!({
+                    "name":"Phone","identity":B64.encode(b"new"), "deviceKey":B64.encode(second.signature_key()),
+                    "keyPackage":B64.encode(&package),"credentialId":B64.encode(&account.id),
+                    "attestationObject":B64.encode(object),"clientDataJSON":B64.encode(client)
+                }),
+            )
         };
         let stale = issue();
         let expired = issue();
-        first.deliver(proof(&stale)).await;
-        first.deliver(proof(&[])).await;
+        first.deliver(proof(&stale, true)).await;
+        first.deliver(proof(&expired, false)).await;
         store::connect(dir.path())
             .unwrap()
             .execute("UPDATE join_approval SET expires=0", [])
             .unwrap();
-        first.deliver(proof(&expired)).await;
+        first.deliver(proof(&expired, true)).await;
         first.quiet().await;
         assert_eq!(first.members(), 2);
-        let accepted = proof(&issue());
+        let accepted = proof(&issue(), true);
         first.deliver(accepted.clone()).await;
         outbox(&first.posted, 2).await;
         first.deliver(accepted).await;

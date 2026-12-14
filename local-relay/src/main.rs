@@ -18,6 +18,7 @@ relay --destination NAME --server-key PIN --user PERSON --url wss://HOST:PORT [-
 relay card [--destination NAME]
 relay run PROGRAM [--cwd DIR] [--destination NAME]
 relay join SESSION [--after OFFSET] [--destination NAME]
+relay approve-join [--data DIR]
 relay devices [--destination NAME]
 relay watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
 relay desktop [DEVICE] [--mode off|view|control|admin] [--destination NAME]
@@ -131,10 +132,7 @@ async fn main() -> io::Result<()> {
         }
     };
     if command == "approve-join" {
-        use std::io::Read;
-        let mut input = String::new();
-        io::stdin().take(262145).read_to_string(&mut input)?;
-        println!("{}", join::approve(&dir, &input)?);
+        println!("{}", join::approve(&dir)?);
         return Ok(());
     }
     if command == "card" {

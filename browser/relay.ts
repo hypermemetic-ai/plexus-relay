@@ -162,7 +162,7 @@ export async function openDevice(connection: Connection, user: string, destinati
   // A reservation can pin a destination. Verify its pin
   // before saving the invitation or opening a WebAuthn prompt. Interactive
   // pairing keeps its local confirmation callback.
-  async function pair(input: string, signal?: AbortSignal, confirmation?: string | ((fingerprint: string) => void)) {
+  async function pair(input: string, signal?: AbortSignal, confirmation?: string | ((fingerprint: string) => void), localName?: string) {
     const token = await invitation(input, destination);
     const shown = typeof confirmation === "function" ? confirmation : undefined;
     const reserved = typeof confirmation === "string";
@@ -195,7 +195,7 @@ export async function openDevice(connection: Connection, user: string, destinati
         const device = await store.run((endpoint, s) => ({
           result: { identity: decode(s.identity), key: endpoint().key(), package: endpoint().key_package() }, save: true,
         }));
-        const { packet, fingerprint } = await pairingRequest(token, device.identity, device.key, device.package);
+        const { packet, fingerprint } = await pairingRequest(token, device.identity, device.key, device.package, localName, undefined, signal);
         await store.run((_client, s) => {
           s.request = encode(packet);
           s.requestId = requestId;
@@ -228,9 +228,9 @@ export async function openDevice(connection: Connection, user: string, destinati
 
   // A further device (PASSKEY-4): given the machine's card, not through the
   // relay, it asks for a challenge, refuses one the card's key did not
-  // sign, answers it with a touch of the passkey the machine enrolled, and
+  // sign, registers a fresh passkey (legacy cards use an assertion), and
   // joins on a Welcome from the card's key alone.
-  async function joinMachine(text: string, signal?: AbortSignal, approval?: {id:string; secret:string}) {
+  async function joinMachine(text: string, signal?: AbortSignal, approval?: {name:string; secret:string; hardware?:boolean}) {
     const card = parseCard(text);
     if (card.name !== destination) throw new Error("This card is for another destination");
     await store.lock("pair", async () => {
@@ -259,10 +259,22 @@ export async function openDevice(connection: Connection, user: string, destinati
       let answered = false;
       for await (const entry of watch(outbox.watch(from), until)) {
         const challenged = await openChallenge(entry.sealed, card, device.key);
-        if (challenged && !answered) {
-          const proof = await assertJoin(challenged, joinStatement(challenged.nonce, device.key, card), approval);
-          await relay.send(destination, joinRecord(challenged.nonce, device.package, proof.credentialId,
-            proof.authenticatorData, proof.clientDataJSON, proof.signature));
+        // Recovery replays from the original cursor to collect a lost Welcome.
+        // Never prompt for a registration on an already expired challenge.
+        if (challenged && !answered && challenged.expires * 1000 > Date.now()) {
+          const statement = joinStatement(challenged.nonce, device.key, card);
+          if (approval) {
+            const fingerprint = encode(new Uint8Array(await crypto.subtle.digest("SHA-256", decode(card.mlsKey))));
+            const {packet} = await pairingRequest({
+              ...card, fingerprint, expires: challenged.expires, origin: location.origin,
+              secret: approval.secret, hardware: approval.hardware,
+            }, device.identity, device.key, device.package, approval.name, {nonce: challenged.nonce, statement}, until);
+            await relay.send(destination, packet);
+          } else {
+            const proof = await assertJoin(challenged, statement);
+            await relay.send(destination, joinRecord(challenged.nonce, device.package, proof.credentialId,
+              proof.authenticatorData, proof.clientDataJSON, proof.signature));
+          }
           answered = true;
           continue;
         }

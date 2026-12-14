@@ -62,7 +62,7 @@ fn random() -> Result<[u8; 32]> {
     Ok(bytes)
 }
 
-fn aes_key(secret: &[u8], fingerprint: &[u8]) -> [u8; 32] {
+pub(crate) fn aes_key(secret: &[u8], fingerprint: &[u8]) -> [u8; 32] {
     let mut key = [0; 32];
     Hkdf::<Sha256>::new(Some(fingerprint), secret)
         .expand(b"simple-relay/pair/v1", &mut key)
@@ -231,6 +231,7 @@ pub(crate) fn issue_for(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Registration {
+    name: Option<String>,
     identity: String,
     device_key: String,
     key_package: String,
@@ -240,20 +241,22 @@ struct Registration {
     client_data: String,
 }
 
-struct Enrollment {
-    enrolled: Enrolled,
-    identity: Vec<u8>,
-    signing_key: [u8; 32],
-    key_package: Vec<u8>,
+pub(crate) struct Enrollment {
+    pub(crate) name: Option<String>,
+    pub(crate) enrolled: Enrolled,
+    pub(crate) identity: Vec<u8>,
+    pub(crate) signing_key: [u8; 32],
+    pub(crate) key_package: Vec<u8>,
 }
 
 /// Open the request and check its registration: nothing is changed.
-fn enroll(
+pub(crate) fn enroll(
     host: &Endpoint,
     verifier: &Verifier,
     key: &[u8],
     group: &[u8],
     payload: &[u8],
+    proof: Option<&[u8]>,
 ) -> Result<Enrollment> {
     let (nonce, ciphertext) = payload
         .split_at_checked(12)
@@ -269,9 +272,28 @@ fn enroll(
         .map_err(|_| anyhow!("invalid invitation"))?;
     let registration: Registration = serde_json::from_slice(&plain)?;
     let key_package = B64.decode(registration.key_package)?;
+    let name = registration.name;
+    if let Some(label) = &name {
+        ensure!(
+            !label.is_empty()
+                && label.trim() == label
+                && label.chars().count() <= 64
+                && !label.chars().any(char::is_control)
+                && !label.starts_with("key:")
+                && !label.starts_with("mls:"),
+            "invalid device name"
+        );
+    }
+    let (purpose, challenge) = match proof {
+        Some(base) => (join::PURPOSE, [base, &key_package].concat()),
+        None => (
+            PURPOSE,
+            statement(&host.signature_key(), group, &key_package),
+        ),
+    };
     let enrolled = verifier.enrol(
-        PURPOSE,
-        &statement(&host.signature_key(), group, &key_package),
+        purpose,
+        &challenge,
         &B64.decode(registration.attestation_object)?,
         &B64.decode(registration.client_data)?,
     )?;
@@ -285,6 +307,7 @@ fn enroll(
         .try_into()
         .map_err(|_| anyhow!("device key is not 32 bytes"))?;
     Ok(Enrollment {
+        name,
         enrolled,
         identity,
         signing_key,
@@ -309,6 +332,7 @@ impl Entries for Pairing {
                 Some(PREFIX) => pair(keep, &bytes[4..], self.confirm.load(Ordering::SeqCst)),
                 Some(OLD_PREFIX) => reload(keep, bytes),
                 Some(join::ASK) => join::ask(keep, bytes),
+                Some(join::FRESH) => join::fresh(keep, bytes),
                 Some(join::JOIN) => join::join(keep, bytes),
                 _ => Ok(()),
             },
@@ -379,7 +403,7 @@ fn pair(keep: &mut Keep<'_>, payload: &[u8], confirm: bool) -> io::Result<()> {
         return Ok(());
     }
     let verifier = verifier(&origin)?;
-    let enrollment = match enroll(keep.endpoint(), &verifier, &key, &group, payload) {
+    let enrollment = match enroll(keep.endpoint(), &verifier, &key, &group, payload, None) {
         Ok(enrollment) => enrollment,
         Err(e) => {
             eprintln!("local-relay: a pairing request was refused: {e}");
@@ -398,7 +422,8 @@ fn pair(keep: &mut Keep<'_>, payload: &[u8], confirm: bool) -> io::Result<()> {
                 enrollment.identity,
                 &enrollment.signing_key[..],
                 enrollment.key_package,
-                serde_json::to_vec(&enrollment.enrolled).map_err(io::Error::other)?,
+                serde_json::to_vec(&(&enrollment.enrolled, &enrollment.name))
+                    .map_err(io::Error::other)?,
                 fingerprint,
                 expires
             ],
@@ -421,6 +446,7 @@ fn admit(keep: &mut Keep<'_>, group: &[u8], enrollment: Enrollment) -> io::Resul
         return Ok(());
     }
     let tx = keep.transaction();
+    save_passkey(tx, &enrollment)?;
     tx.execute(
         "UPDATE pairing SET credential=?1,secret=NULL",
         [serde_json::to_vec(&enrollment.enrolled).map_err(io::Error::other)?],
@@ -434,6 +460,24 @@ fn admit(keep: &mut Keep<'_>, group: &[u8], enrollment: Enrollment) -> io::Resul
         ],
     )
     .map_err(storage)?;
+    Ok(())
+}
+
+/// A named registration retires the shared passkey join path permanently.
+pub(crate) fn save_passkey(tx: &Transaction<'_>, e: &Enrollment) -> io::Result<()> {
+    let Some(name) = &e.name else { return Ok(()) };
+    tx.execute(
+        "INSERT INTO device_passkeys VALUES(?1,?2,?3,?4)",
+        params![
+            plexus_mls::principal(&e.signing_key),
+            name,
+            e.enrolled.credential_id,
+            serde_json::to_vec(&e.enrolled).map_err(io::Error::other)?
+        ],
+    )
+    .map_err(storage)?;
+    tx.execute("INSERT OR IGNORE INTO local_approval_only VALUES(1)", [])
+        .map_err(storage)?;
     Ok(())
 }
 
@@ -482,13 +526,17 @@ pub(crate) fn decide(keep: &mut Keep<'_>, shown: &str, add: bool) -> io::Result<
     }
     tx.execute("DELETE FROM pending_pairing", [])
         .map_err(storage)?;
-    let Some(enrolled) = enrolled(&credential).filter(|_| add && store::now() < expires) else {
+    let pending = serde_json::from_slice::<(Enrolled, Option<String>)>(&credential)
+        .ok()
+        .or_else(|| enrolled(&credential).map(|e| (e, None)));
+    let Some((enrolled, name)) = pending.filter(|_| add && store::now() < expires) else {
         return Ok(false);
     };
     admit(
         keep,
         &group,
         Enrollment {
+            name,
             enrolled,
             identity,
             signing_key,
