@@ -19,20 +19,23 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
   const f = await fixture(t);
   const token = await f.local("laptop", true, "live");
   const dir = f.localDir("laptop");
-  let rtc = {};
+  let secret;
   if (route === "relay") {
     const turn = spawn(resolve(relay,"../examples/check-turn"), [], {stdio:["ignore","pipe","inherit"]});
     t.after(() => turn.kill());
     await once(turn, "spawn");
     const [line] = await once(createInterface({input:turn.stdout}), "line");
-    rtc = JSON.parse(line);
-    await writeFile(join(dir,"desktop-ice.json"), line, {mode:0o600});
+    const config = JSON.parse(line);
+    secret=config.secret;
+    delete config.secret;
+    await writeFile(join(dir,"turn.secret"),secret,{mode:0o600});
+    await writeFile(join(dir,"desktop-ice.json"), JSON.stringify(config), {mode:0o600});
   }
   const owner = (...args) => promisify(execFile)(relay,
     [...args, "--data", dir, "--key-file", join(dir,"local.key")]);
   const {page, pair} = await f.device("laptop");
   await pair(token);
-  await page.evaluate(async ({rtc,native}) => {
+  await page.evaluate(async ({native}) => {
     window.session = await device.connect();
     const {openPairedDesktop} = await import("/desktop.js");
     const create = RTCPeerConnection.prototype.createDataChannel;
@@ -41,9 +44,9 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
       return window.wire = create.apply(this, args);
     };
     window.start = async mode => {
-      window.live = await openPairedDesktop(document.body, session, {mode, rtc, native});
+      window.live = await openPairedDesktop(document.body, session, {mode, native});
     };
-  }, {rtc,native});
+  }, {native});
   const id = (await owner("devices")).stdout.trim();
   async function verifyRoute() {
     const types = await page.evaluate(async () => {
@@ -54,6 +57,21 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
     });
     if (route === "relay") assert.deepEqual(types, ["relay","relay"]);
     else assert.ok(types.every(type => type !== "relay"));
+  }
+  const set = mode => owner("desktop", id, "--mode", mode);
+  const access = () => page.evaluate(async () => (await session.desktop()).access());
+  assert.deepEqual(await access(), {device:id,permission:"off"});
+  const routes = () => page.evaluate(()=>session.routes());
+  await assert.rejects(routes(),/denied/i);
+  await set("admin");
+  const rtc = await routes();
+  if (route === "relay") {
+    assert.equal(rtc.iceTransportPolicy,"relay");
+    assert.ok(!JSON.stringify(rtc).includes(secret));
+    const [server] = rtc.iceServers;
+    assert.notEqual(server.username,(await routes()).iceServers[0].username);
+    const ttl=Number(server.username.split(":")[0])-Math.floor(Date.now()/1000);
+    assert.ok(ttl>0 && ttl<=300);
   }
   await t.test("live Echo preserves the MLS caller and cancels a stream", async () => {
     const result = await page.evaluate(async rtc => {
@@ -81,10 +99,6 @@ for (const route of ["direct", "relay"]) test((native ? "VP8" : "RFB") + " MLS d
     const drop = events.indexOf("drop", count);
     assert.ok(drop > count && drop - count < 100000);
   });
-  const set = mode => owner("desktop", id, "--mode", mode);
-  const access = () => page.evaluate(async () => (await session.desktop()).access());
-  assert.deepEqual(await access(), {device:id,permission:"off"});
-  await set("admin");
   assert.deepEqual(await access(), {device:id,permission:"admin"});
   await page.evaluate(async () => (await session.desktop()).revoke());
   assert.deepEqual(await access(), {device:id,permission:"off"});

@@ -12,10 +12,10 @@ mkdir -p build/pkg dist/pkg
 # Export the public relay tree and the mounts served on the paired connection.
 PLEXUS_DATA= cargo run --locked --quiet --manifest-path ../Cargo.toml --example browser-ir -- "$PWD/build"
 cargo build --locked --manifest-path ../../plexus-gen/Cargo.toml
-for name in echo locus desktop; do
+for name in echo locus desktop turn; do
   cargo run --locked --quiet --manifest-path ../local-relay/Cargo.toml --example echo-ir -- "$name" > "build/$name.json"
 done
-for name in simple-relay outbox echo locus desktop; do
+for name in simple-relay outbox echo locus desktop turn; do
   "$CARGO_TARGET_DIR/debug/plexus-gen" ts "build/$name.json" > "build/$name.plexus.ts"
 done
 cargo build --locked --target wasm32-unknown-unknown --release --manifest-path "$mls/browser/Cargo.toml"

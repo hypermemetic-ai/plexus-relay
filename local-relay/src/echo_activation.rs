@@ -50,6 +50,12 @@ pub(crate) fn with_desktop(
             }
         });
     }
+    use crate::desktop::turn;
+    turn::serve(
+        turn::Turn::new(context.clone()),
+        &mut server,
+        turn::Turn::NAMESPACE,
+    );
     desktop::serve(
         desktop::Desktop::new(context),
         &mut server,

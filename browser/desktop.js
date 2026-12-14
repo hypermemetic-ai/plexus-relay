@@ -58,8 +58,9 @@ export async function openDesktop(target, { mode, exchange, signal, rtc = {}, na
   return { ...live, diagnostics: diagnostics(target, wire, live, mode === "control") };
 }
 
-export async function openPairedDesktop(target, session, { mode, rtc, signal, native = false } = {}) {
+export async function openPairedDesktop(target, session, { mode, signal, native = false } = {}) {
   const host = await session.desktop();
+  const rtc = await session.routes();
   const stopped = new AbortController();
   return openDesktop(target, {
     mode, rtc, native, signal: AbortSignal.any([session.signal, stopped.signal, ...(signal ? [signal] : [])]),

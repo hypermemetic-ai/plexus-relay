@@ -41,6 +41,8 @@ rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+hmac = "0.12"
+sha1 = "0.10"
 plexus-relay = { path = ".." }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "net", "process", "rt", "signal", "sync", "time"] }

@@ -269,6 +269,19 @@ export async function openLocal(
       echo: new EchoClient(connection),
       signaling: connection,
       signal: abort.signal,
+      async routes(): Promise<RTCConfiguration> {
+        const { TurnClient } = await import("./turn.plexus.ts");
+        const client = new TurnClient(connection);
+        try { await client.bind(); }
+        catch (error) {
+          // Pre-TURN hosts don't have this mount. Never downgrade a denial,
+          // an interface mismatch or a failure after the mount was found.
+          if ((error as {code?:string}).code === "not-found") return {};
+          throw error;
+        }
+        const routes = await client.issue();
+        return { iceServers: routes.servers, iceTransportPolicy: routes.relayOnly ? "relay" : "all" };
+      },
       async desktop() {
         const { DesktopClient } = await import("./desktop.plexus.ts");
         return new DesktopClient(connection).bind();

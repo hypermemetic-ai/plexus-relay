@@ -245,3 +245,15 @@ Each inbox and outbox assigns dense offsets beginning at one and commits an appe
 `read` and `watch` take the last offset already seen. Use `0` to begin. A read page contains `items` and, when more entries remain, a `next` offset to pass as `after`. An entry has `offset`, `at` (Unix seconds) and `sealed`. A reader opening behind retention receives the `gap` error with the first available offset. Resume with `after = first - 1`. When all entries have expired, `first` is the next offset to be assigned. An open watch overtaken by retention continues at the first surviving offset. The jump between delivered offsets identifies the gap.
 
 `destinations` and `find` page in destination-name order. Pass the returned `next` string unchanged as the next `--after`. Each search key is optional and matches exactly. Page sizes are bounded to 1–100 items. An outbox read page also caps its payloads at 8 MiB. When the byte limit shortens a page, continue from its returned offset.
+
+### Short-lived TURN credentials
+
+For forced relay, put the following in the host data directory as `desktop-ice.json`. Replace the example URL with the operator's TURN service.
+
+```json
+{"turnRest":true,"iceTransportPolicy":"relay","iceServers":[{"urls":["turns:turn.example.org:5349?transport=tcp"],"username":"","credential":""}]}
+```
+
+Set up the [coturn REST authentication mechanism](https://github.com/coturn/coturn/blob/master/README.turnserver) with a dedicated random shared secret. Store that same secret (at least 32 characters) in `turn.secret` beside the JSON, readable only by the host account (0600). Trust each issuing host as a credential issuer. Keep clocks synchronized and rotate the secret if an issuer is compromised.
+
+The generated turn client requests a new credential through the paired channel before opening a desktop. Each end gets a separate five-minute username. Expiration bounds new allocations. The desktop grant and the authenticated channel still control active sessions. Static host passwords stay private. Migrate a static relay-only configuration to REST before using this browser. Without ICE configuration both sides retain the existing direct path.

@@ -21,17 +21,19 @@ use tokio::{
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Ice {
+    #[serde(default)]
+    turn_rest: bool,
     ice_servers: Vec<RTCIceServer>,
     ice_transport_policy: RTCIceTransportPolicy,
 }
 
-pub(crate) fn configuration(path: &std::path::Path) -> anyhow::Result<RTCConfiguration> {
+fn settings(path: &std::path::Path) -> anyhow::Result<(RTCConfiguration, bool)> {
     let raw = match std::fs::read(path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e.into()),
     };
-    let ice: Ice = serde_json::from_slice(&raw)?;
+    let mut ice: Ice = serde_json::from_slice(&raw)?;
     anyhow::ensure!(matches!(
         ice.ice_transport_policy,
         RTCIceTransportPolicy::All | RTCIceTransportPolicy::Relay
@@ -44,11 +46,130 @@ pub(crate) fn configuration(path: &std::path::Path) -> anyhow::Result<RTCConfigu
                 .any(|url| url.starts_with("turn:") || url.starts_with("turns:"))
         );
     }
-    Ok(RTCConfiguration {
-        ice_servers: ice.ice_servers,
-        ice_transport_policy: ice.ice_transport_policy,
-        ..Default::default()
-    })
+    if ice.turn_rest {
+        use std::os::unix::fs::PermissionsExt;
+        let file = std::fs::File::open(path.with_file_name("turn.secret"))?;
+        anyhow::ensure!(file.metadata()?.permissions().mode() & 0o077 == 0);
+        let secret = std::io::read_to_string(file)?;
+        let secret = secret.trim_end();
+        anyhow::ensure!(secret.len() >= 32);
+        let mut issued = false;
+        for server in &mut ice.ice_servers {
+            anyhow::ensure!(server.username.is_empty() && server.credential.is_empty());
+            if server
+                .urls
+                .iter()
+                .any(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+            {
+                anyhow::ensure!(
+                    server
+                        .urls
+                        .iter()
+                        .all(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+                );
+                let expires = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_secs()
+                    + 300;
+                let nonce = getrandom::u64().map_err(|_| anyhow::anyhow!("rng"))?;
+                server.username = format!("{expires}:{nonce:016x}");
+                server.credential = password(secret.as_bytes(), &server.username);
+                issued = true;
+            }
+        }
+        anyhow::ensure!(issued);
+    }
+    Ok((
+        RTCConfiguration {
+            ice_servers: ice.ice_servers,
+            ice_transport_policy: ice.ice_transport_policy,
+            ..Default::default()
+        },
+        ice.turn_rest,
+    ))
+}
+
+// coturn REST uses the base64 HMAC-SHA1 of the full expiring username.
+fn password(secret: &[u8], name: &str) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use hmac::{Hmac, Mac};
+    let mut mac = Hmac::<sha1::Sha1>::new_from_slice(secret).expect("HMAC key");
+    mac.update(name.as_bytes());
+    STANDARD.encode(mac.finalize().into_bytes())
+}
+
+pub(crate) fn configuration(path: &std::path::Path) -> anyhow::Result<RTCConfiguration> {
+    Ok(settings(path)?.0)
+}
+
+#[plexus::activation]
+pub mod turn {
+    use super::*;
+    pub struct IceRoute {
+        pub urls: Vec<String>,
+        pub username: String,
+        pub credential: String,
+    }
+    pub struct Routes {
+        pub relay_only: bool,
+        pub servers: Vec<IceRoute>,
+    }
+    pub enum TurnError {
+        Denied,
+        Unavailable,
+    }
+    pub struct Turn {
+        context: Option<Context>,
+    }
+    impl Turn {
+        pub(crate) fn new(context: Option<Context>) -> Self {
+            Self { context }
+        }
+
+        /// Browser-only credentials for a fresh peer. Never export static secrets.
+        pub fn issue(&self) -> Result<Routes, TurnError> {
+            let ctx = self.context.as_ref().ok_or(TurnError::Denied)?;
+            let grant = ctx.group.desktop.grant.borrow();
+            let writable = crate::device_access::writable(&ctx.group, &ctx.principal)
+                .ok_or(TurnError::Denied)?;
+            let allowed = || {
+                grant
+                    .as_ref()
+                    .is_some_and(|g| g.permits(&ctx.principal, false) && (writable || !g.control))
+                    && matches!(ctx.closed.has_changed(), Ok(false))
+            };
+            if !allowed() {
+                return Err(TurnError::Denied);
+            }
+            let (config, rest) =
+                settings(&ctx.group.desktop.socket.with_file_name("desktop-ice.json"))
+                    .map_err(|_| TurnError::Unavailable)?;
+            if !allowed() {
+                return Err(TurnError::Denied);
+            }
+            let relay_only = config.ice_transport_policy == RTCIceTransportPolicy::Relay;
+            if !rest && relay_only {
+                return Err(TurnError::Unavailable);
+            }
+            let servers = if rest {
+                config
+                    .ice_servers
+                    .into_iter()
+                    .map(|s| IceRoute {
+                        urls: s.urls,
+                        username: s.username,
+                        credential: s.credential,
+                    })
+                    .collect()
+            } else {
+                vec![]
+            };
+            Ok(Routes {
+                relay_only,
+                servers,
+            })
+        }
+    }
 }
 
 pub(crate) struct Grant {
@@ -104,6 +225,7 @@ impl Grant {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Context {
     pub group: Arc<Group>,
     pub principal: String,
