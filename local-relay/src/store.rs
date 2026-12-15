@@ -39,6 +39,7 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS devices (
             principal TEXT PRIMARY KEY, identity BLOB NOT NULL, watch_only INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS manual_desktop (principal TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS device_events (
             seq INTEGER PRIMARY KEY, at INTEGER NOT NULL DEFAULT (unixepoch()),
             principal TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL

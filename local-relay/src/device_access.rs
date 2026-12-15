@@ -58,30 +58,47 @@ pub mod devices {
         /// Change the permission checked when a device starts or controls a terminal.
         pub fn watch_only(&self, device: String, enabled: bool) -> Result<(), DeviceError> {
             let principal = self.principal(&device)?;
-            let found = self
+            let changed = self
                 .group
                 .read(|db| {
-                    let changed = db.execute(
-                        "UPDATE devices SET watch_only=?1 WHERE principal=?2 AND watch_only<>?1",
-                        params![enabled, principal],
-                    )?;
-                    if changed != 0 {
-                        self.group.retire(&principal);
-                        return Ok(true);
-                    }
                     db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM devices WHERE principal=?1)",
-                        [&principal],
+                        "UPDATE devices SET watch_only=?1
+                    WHERE principal=?2 AND watch_only<>?1
+                    RETURNING NOT EXISTS(SELECT 1 FROM manual_desktop WHERE principal=?2)",
+                        params![enabled, principal],
                         |r| r.get::<_, bool>(0),
                     )
+                    .optional()
+                    .and_then(|changed| {
+                        if changed.is_some() {
+                            self.group.retire(&principal);
+                            return Ok(changed);
+                        }
+                        db.query_row(
+                            "SELECT 1 FROM devices WHERE principal=?1",
+                            [&principal],
+                            |_| Ok(None),
+                        )
+                    })
                 })
                 .ok_or(DeviceError::UnknownDevice)?
-                .map_err(failed)?;
-            if !found {
-                return Err(DeviceError::UnknownDevice);
-            }
-            if enabled {
-                self.group.desktop.revoke(&principal, true);
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => DeviceError::UnknownDevice,
+                    _ => failed(e),
+                })?;
+            if let Some(automatic) = changed {
+                // Fresh sessions re-evaluate the local limit. A manual veto
+                // remains effective, and no-op edits must not drop a session.
+                if enabled {
+                    self.group.screen(&principal).revoke(&principal, true)
+                }
+                if automatic && self.group.paired_desktop.get().is_some() {
+                    self.group
+                        .screens
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&principal);
+                }
             }
             Ok(())
         }
@@ -90,16 +107,24 @@ pub mod devices {
         pub fn share(&self, device: String, kind: String, data: String) -> Result<(), DeviceError> {
             let principal = self.principal(&device)?;
             self.group
-                .desktop
+                .screen(&principal)
                 .share(&principal, kind, data, || writable(&self.group, &principal))
                 .map_err(desktop_error)
         }
 
-        /// Granting another key ends the previous desktop grant.
+        /// Locally override this browser. A manual decision disables automatic access after restart.
         pub fn desktop(&self, device: String, mode: String) -> Result<String, DeviceError> {
             let principal = self.principal(&device)?;
-            self.group
-                .desktop
+            let policy = self.group.screen(&principal);
+            if matches!(mode.as_str(), "off" | "view" | "control" | "admin")
+                && !self.group.manual_desktop(&principal)
+            {
+                if mode == "off" {
+                    policy.revoke(&principal, false);
+                }
+                return Err(DeviceError::Storage);
+            }
+            policy
                 .access(principal.clone(), mode, || {
                     writable(&self.group, &principal)
                 })
@@ -156,6 +181,15 @@ pub mod devices {
                 Ok(true) => {
                     self.group.retire(&principal);
                     self.group.desktop.revoke(&principal, false);
+                    if let Some(policy) = self
+                        .group
+                        .screens
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&principal)
+                    {
+                        policy.revoke(&principal, false);
+                    }
                     Ok(())
                 }
                 Ok(false) => Err(DeviceError::UnknownDevice),
@@ -318,6 +352,102 @@ mod tests {
         let group = Arc::new(Group::default());
         *group.lock() = Some((machine(dir), crate::store::connect(dir).unwrap()));
         group
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn automatic_desktop_is_named_and_local_override_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let pair = Paired::new(dir.path(), "work", "machine", 1);
+        let id = plexus_mls::principal(&pair.device.signature_key());
+        {
+            let group = held(dir.path());
+            group.paired_desktop.set(true).unwrap();
+            let owner = devices::Devices::new(group.clone());
+            assert_eq!(owner.desktop(id.clone(), "status".into()).unwrap(), "off");
+            group
+                .read(|db| {
+                    db.execute(
+                        "INSERT INTO device_passkeys VALUES(?1,'local',X'01',X'02')",
+                        [&id],
+                    )
+                })
+                .unwrap()
+                .unwrap();
+        }
+        for (limit, expected) in [(false, "view"), (true, "control"), (true, "off")] {
+            let group = held(dir.path());
+            group.paired_desktop.set(limit).unwrap();
+            let owner = devices::Devices::new(group.clone());
+            assert_eq!(
+                owner.desktop(id.clone(), "status".into()).unwrap(),
+                expected
+            );
+            if expected == "control" {
+                owner.watch_only(id.clone(), true).unwrap();
+                assert_eq!(owner.desktop(id.clone(), "status".into()).unwrap(), "view");
+                owner.watch_only(id.clone(), false).unwrap();
+                assert_eq!(
+                    owner.desktop(id.clone(), "status".into()).unwrap(),
+                    "control"
+                );
+                owner.desktop(id.clone(), "off".into()).unwrap();
+                assert_eq!(owner.desktop(id.clone(), "status".into()).unwrap(), "off");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_original_pairing_needs_its_credential_and_is_view_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pair = Paired::new(dir.path(), "work", "machine", 1);
+        let id = plexus_mls::principal(&pair.device.signature_key());
+        let group = held(dir.path());
+        let first = plexus_credentials::passkey::Enrolled {
+            credential_id: vec![4],
+            public_key: vec![5],
+            sign_count: 0,
+            aaguid: [0; 16],
+            backup_eligible: false,
+            backed_up: false,
+        };
+        group
+            .read(|db| {
+                db.execute(
+                    "UPDATE pairing SET credential=?1",
+                    [serde_json::to_vec(&first).unwrap()],
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.paired_limit(&id, true), None);
+        group
+            .read(|db| db.execute("INSERT INTO local_approval_only VALUES(1)", []))
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.paired_limit(&id, true), Some(false));
+        assert_eq!(group.paired_limit("other", true), None);
+        group
+            .read(|db| db.execute("INSERT INTO devices VALUES('unknown',X'01',0)", []))
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.paired_limit(&id, true), None);
+        group
+            .read(|db| {
+                db.execute(
+                    "INSERT INTO device_passkeys VALUES('unknown','new',X'04',X'01')",
+                    [],
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.paired_limit(&id, true), None);
+        group
+            .read(|db| db.execute("UPDATE device_passkeys SET credential_id=X'08'", []))
+            .unwrap()
+            .unwrap();
+        assert_eq!(group.paired_limit(&id, true), Some(false));
+        assert!(group.manual_desktop(&id));
+        assert_eq!(group.paired_limit(&id, true), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

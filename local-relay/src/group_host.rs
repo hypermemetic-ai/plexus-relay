@@ -400,14 +400,45 @@ pub async fn run(
     origin: &str,
     group: &str,
     path: &Path,
+    wait: bool,
     mode: &str,
     dir: &Path,
     issuer: Option<String>,
 ) -> Result<()> {
+    let lease = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("group-host.lock"))?;
+    lease.try_lock().map_err(|err| {
+        anyhow::anyhow!("Cannot lock this computer. Is Locus already running? {err}")
+    })?;
     let seed = std::fs::read(path)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("expected 32 byte seed"))?;
-    serve(origin, group, seed, mode, dir, issuer, None).await
+    // The agent submits a signed proof over its own channel. A closed
+    // socket before the first accepted policy can mean a pending receipt.
+    // Never silently reconnect a session after removal or policy failure.
+    let mut waiting = wait;
+    let end = tokio::time::Instant::now() + Duration::from_secs(240);
+    loop {
+        let result = serve(
+            origin,
+            group,
+            seed,
+            mode,
+            dir,
+            issuer.clone(),
+            None,
+            &mut waiting,
+        )
+        .await;
+        if !waiting || tokio::time::Instant::now() >= end {
+            return result;
+        }
+        sleep(Duration::from_secs(3)).await;
+    }
 }
 pub async fn serve(
     origin: &str,
@@ -417,6 +448,7 @@ pub async fn serve(
     dir: &Path,
     issuer: Option<String>,
     terminal: Option<agent_terminal::AgentTerminal>,
+    waiting: &mut bool,
 ) -> Result<()> {
     let mut url = url::Url::parse(origin)?;
     ensure!(
@@ -463,6 +495,24 @@ pub async fn serve(
         json!({"host":host,"group":group,"signature":sig}).to_string(),
     ))
     .await?;
+    // Complete registration before reading any stdin or starting a
+    // heartbeat. One unsuccessful attempt must not leave threads behind.
+    let first = timeout(Duration::from_secs(10), ws.next())
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("waiting for registration"))??;
+    let policy: Value = serde_json::from_str(first.to_text()?)?;
+    ensure!(
+        policy["op"] == "policy",
+        "expected the initial computer policy"
+    );
+    let reply = h.policy(&policy)?;
+    timeout(
+        Duration::from_secs(10),
+        ws.send(Message::text(json!({"ok":reply}).to_string())),
+    )
+    .await??;
+    *waiting = false;
+    eprintln!("Locus connected to the group.");
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     std::thread::spawn(move || {
         for line in std::io::stdin().lines().map_while(Result::ok) {

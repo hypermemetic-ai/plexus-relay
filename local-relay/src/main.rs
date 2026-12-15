@@ -16,7 +16,7 @@ use plexus::tls::Identity;
 use plexus_locus::{Locus, devices::Devices, join, pairing};
 
 const USAGE: &str = "\
-locus group --origin URL --group ID --key-file HOST --mode connect|chat|terminal.read,terminal.write|desktop.view,desktop.control [--data DIR --server-key PIN]
+locus group --origin URL --group ID [--name NAME | --key-file HOST] [--wait-registration] --mode connect|chat|terminal.read,terminal.write|desktop.view,desktop.control [--data DIR --server-key PIN]
 locus connect --name NAME [--origin URL --server-key PIN] [--group ID --mode SERVICES]
 locus resume --name NAME [--origin URL --server-key PIN] [--group ID --mode SERVICES]
 locus pair --name NAME [--origin http://localhost:PORT]
@@ -30,7 +30,9 @@ locus watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME
 locus share DEVICE --mode clipboard|file < input
 locus axon KEY --mode observe,changes,recall,input,inspect [--destination NAME]
 locus desktop [DEVICE] [--mode off|view|control|admin|observations|observe|changes|recall|no-observe|no-changes|no-recall|input|no-input|inspect|no-inspect|supervise|no-supervise] [--destination NAME]
-All commands accept --data DIR. Connect and resume use its saved computer key.";
+All commands accept --data DIR. Named computers use ~/.local/share/locus/computers/NAME.
+Connect and resume reuse that private identity. --paired-desktop off|view|control sets
+the local limit for approved paired browsers with a current signed desktop grant.";
 
 fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {
     if let Some(file) = explicit {
@@ -58,6 +60,85 @@ fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::
         }
     }
     Identity::from_key_file(file)
+}
+
+// Keep the CLI, App2 installer and desktop command on the same identity.
+// Existing MLS state is never copied or merged. A second live identity
+// must be disambiguated by the owner.
+fn computer_dir(home: &Path, name: Option<&str>) -> io::Result<PathBuf> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let root = home.join(".local/share/locus/computers");
+    let old = home.join(".local/share/simple-relay");
+    let ambiguous = || {
+        io::Error::other("Multiple Locus installations. Choose the original one with --data DIR.")
+    };
+    if let Some(name) = name {
+        let existing = old.join(URL_SAFE_NO_PAD.encode(name));
+        let safe = !name.is_empty()
+            && name.len() <= 48
+            && !name.starts_with('-')
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+        // Other Plexus destinations may contain arbitrary bytes, including
+        // dot segments. They cannot alias any ordinary computer name.
+        let folder = if safe {
+            name.to_owned()
+        } else {
+            format!("_{}", URL_SAFE_NO_PAD.encode(name))
+        };
+        let path = root.join(folder);
+        let mut found = None;
+        for candidate in [&path, &existing] {
+            if candidate.try_exists()? {
+                if found.is_some() {
+                    return Err(ambiguous());
+                }
+                found = Some(candidate.clone());
+            }
+        }
+        let legacy = home.join(".app2-locus");
+        if legacy.join("mls.db").try_exists()? {
+            let db = rusqlite::Connection::open_with_flags(
+                legacy.join("mls.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(io::Error::other)?;
+            if db.table_exists(None, "pairing").map_err(io::Error::other)?
+                && db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pairing WHERE name=?1)",
+                        [name],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(io::Error::other)?
+            {
+                if found.is_some() {
+                    return Err(ambiguous());
+                }
+                return Ok(legacy);
+            }
+        }
+        return Ok(found.unwrap_or(path));
+    }
+    let mut found = None;
+    for parent in [root, old] {
+        if !parent.try_exists()? {
+            continue;
+        }
+        if let Some(dir) = terminal_cli::running(&parent)? {
+            if found.replace(dir).is_some() {
+                return Err(ambiguous());
+            }
+        }
+    }
+    let legacy = home.join(".app2-locus");
+    if terminal_cli::active(&legacy)? && found.replace(legacy).is_some() {
+        return Err(ambiguous());
+    }
+    found.ok_or_else(|| {
+        io::Error::other("No running Locus computer. Use --destination NAME or --data DIR.")
+    })
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -93,6 +174,7 @@ async fn main() -> io::Result<()> {
     };
     let mut options = HashMap::new();
     let mut confirm = false;
+    let mut wait = false;
     while let Some(arg) = args.next() {
         if arg == "--help" {
             println!("{USAGE}");
@@ -103,15 +185,30 @@ async fn main() -> io::Result<()> {
             confirm = true;
             continue;
         }
+        if arg == "--wait-registration" && command == "group" && !wait {
+            wait = true;
+            continue;
+        }
         let flag = arg.to_str().ok_or_else(usage)?;
         let allowed = matches!(flag, "--data" | "--key-file")
             || flag == "--destination" && command != "pair"
             || match command {
-                "group" => matches!(flag, "--origin" | "--group" | "--mode" | "--server-key"),
-                "" => matches!(flag, "--server-key" | "--user" | "--url"),
+                "group" => matches!(
+                    flag,
+                    "--origin" | "--group" | "--name" | "--mode" | "--server-key"
+                ),
+                "" => matches!(
+                    flag,
+                    "--server-key" | "--user" | "--url" | "--paired-desktop"
+                ),
                 "connect" | "resume" => matches!(
                     flag,
-                    "--origin" | "--server-key" | "--name" | "--group" | "--mode"
+                    "--origin"
+                        | "--server-key"
+                        | "--name"
+                        | "--group"
+                        | "--mode"
+                        | "--paired-desktop"
                 ),
                 "pair" => matches!(flag, "--origin" | "--name"),
                 "run" => flag == "--cwd",
@@ -129,13 +226,42 @@ async fn main() -> io::Result<()> {
     }
     let get = |name: &str| options.get(OsStr::new(name)).filter(|v| !v.is_empty());
     let text = |name: &str| get(name).and_then(|v| v.to_str()).ok_or_else(usage);
+    let paired_desktop = match get("--paired-desktop")
+        .map(|_| text("--paired-desktop"))
+        .transpose()?
+    {
+        Some("view") => Some(false),
+        Some("control") => Some(true),
+        Some("off") | None => None,
+        _ => return Err(usage()),
+    };
     if command == "group" {
+        let dir = if let Some(d) = get("--data") {
+            PathBuf::from(d)
+        } else if get("--name").is_some() {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .ok_or_else(usage)?;
+            computer_dir(Path::new(&home), Some(text("--name")?))?
+        } else if let Some(key) = get("--key-file") {
+            Path::new(key)
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_owned()
+        } else {
+            return Err(usage());
+        };
+        let key = get("--key-file")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| dir.join("host.key"));
         return group_host::run(
             text("--origin")?,
             text("--group")?,
-            Path::new(get("--key-file").ok_or_else(usage)?),
+            &key,
+            wait,
             text("--mode")?,
-            get("--data").map(Path::new).unwrap_or(Path::new(".")),
+            &dir,
             get("--server-key")
                 .map(|_| text("--server-key").map(String::from))
                 .transpose()?,
@@ -160,13 +286,7 @@ async fn main() -> io::Result<()> {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .ok_or_else(usage)?;
-        let root = PathBuf::from(home).join(".local/share/simple-relay");
-        // Encode the name as a single filesystem component, including "." and "..".
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-        match name {
-            Some(name) => root.join(URL_SAFE_NO_PAD.encode(name)),
-            None => terminal_cli::running(&root)?,
-        }
+        computer_dir(Path::new(&home), name)?
     };
     if matches!(command, "connect" | "resume") {
         if options.contains_key(OsStr::new("--key-file"))
@@ -192,6 +312,27 @@ async fn main() -> io::Result<()> {
         {
             return Err(usage());
         }
+        if !name.is_some_and(|n| {
+            !n.starts_with('-')
+                && !n.is_empty()
+                && n.len() <= 48
+                && n.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        }) {
+            return Err(io::Error::other(
+                "Use 1–48 lowercase letters, digits or hyphens, starting with a letter or digit.",
+            ));
+        }
+        if command == "connect"
+            && !dir.join("relay.key").try_exists()?
+            && ["mls.db", "account", "host.key", "local.db", "pending"]
+                .iter()
+                .any(|file| dir.join(file).exists())
+        {
+            return Err(io::Error::other(
+                "Missing relay.key in existing Locus data. Restore the original key.",
+            ));
+        }
         local_identity(&dir, None, command == "connect")?;
         let share = match (get("--group"), get("--mode")) {
             (None, None) => None,
@@ -205,6 +346,7 @@ async fn main() -> io::Result<()> {
             pin,
             command == "connect",
             share,
+            paired_desktop,
         )
         .await
         .map_err(io::Error::other);
@@ -335,6 +477,9 @@ async fn main() -> io::Result<()> {
         return Err(usage());
     }
     let mut local = Locus::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
+    if let Some(control) = paired_desktop {
+        local = local.with_paired_desktop(control);
+    }
     if let Some(origin) = std::env::var_os("RELAY_FIRST_DEVICE_ORIGIN") {
         local = local.with_first_device(origin.to_str().ok_or_else(usage)?)?;
     }
@@ -437,4 +582,25 @@ async fn setup_desktop(conn: plexus::Connection) -> io::Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod paths {
+    use super::*;
+    #[test]
+    fn private_named_folder_and_old_identity_never_shadow_each_other() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let canonical = home.join(".local/share/locus/computers/studio");
+        let old = home.join(".local/share/simple-relay/c3R1ZGlv");
+        assert_eq!(computer_dir(home, Some("studio")).unwrap(), canonical);
+        assert_eq!(
+            computer_dir(home, Some("..")).unwrap().parent(),
+            canonical.parent()
+        );
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(computer_dir(home, Some("studio")).unwrap(), old);
+        std::fs::create_dir_all(&canonical).unwrap();
+        assert!(computer_dir(home, Some("studio")).is_err());
+    }
 }

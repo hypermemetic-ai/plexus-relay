@@ -308,7 +308,7 @@ fn enrollment(host: &Host<'_>, dir: &Path, pin: &str, pair: bool) -> Result<Opti
 
 #[cfg(test)]
 async fn run(dir: &Path, name: &str, origin: &str, pin: &str, pair: bool) -> Result<()> {
-    serve(dir, name, origin, pin, pair, None).await
+    serve(dir, name, origin, pin, pair, None, None).await
 }
 
 pub async fn serve(
@@ -318,6 +318,7 @@ pub async fn serve(
     pin: &str,
     pair: bool,
     share: Option<(&str, &str)>,
+    desktop: Option<bool>,
 ) -> Result<()> {
     let seed: [u8; 32] = fs::read(dir.join("relay.key"))?
         .try_into()
@@ -353,7 +354,10 @@ pub async fn serve(
         Err(e) => return Err(e.into()),
     }
     let owner = host.account(dir).await?;
-    let local = Locus::open(dir, &me, pin, &owner, name)?;
+    let mut local = Locus::open(dir, &me, pin, &owner, name)?;
+    if let Some(control) = desktop {
+        local = local.with_paired_desktop(control);
+    }
     let _terminal = super::terminal_cli::listen(dir, &me, local.owner_server()).await?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("wss://{}", listener.local_addr()?);
@@ -363,7 +367,7 @@ pub async fn serve(
         result = host.bridge(listener, &owner) => result,
         result = async {
             let Some((group,mode))=share else{return std::future::pending::<Result<()>>().await};
-            Box::pin(super::group_host::serve(origin,group,seed,mode,dir,Some(pin.into()),Some(local.shared_terminal()))).await
+            Box::pin(super::group_host::serve(origin,group,seed,mode,dir,Some(pin.into()),Some(local.shared_terminal()),&mut false)).await
         } => result,
         () = Box::pin(local.run(&url)) => Ok(()),
     }

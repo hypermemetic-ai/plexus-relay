@@ -329,6 +329,9 @@ pub struct Policy {
     pub(crate) socket: std::path::PathBuf,
     slot: Arc<tokio::sync::Semaphore>,
     grant: watch::Sender<Option<Grant>>,
+    // A local override of a standing browser policy must survive a restart.
+    on_withdraw: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    delegated: bool,
 }
 
 impl Default for Policy {
@@ -340,6 +343,8 @@ impl Default for Policy {
             socket: Default::default(),
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
             grant: watch::channel(None).0,
+            on_withdraw: None,
+            delegated: false,
         }
     }
 }
@@ -352,6 +357,31 @@ pub enum AccessError {
 }
 
 impl Policy {
+    /// Give an authenticated browser its own permission channel. The capture
+    /// slot, input lock and supervision hub are still shared by the host. An
+    /// unrelated browser opening chat cannot replace an active viewer.
+    /// Callers enforce the signed permit on every service call and close the
+    /// context when its lease ends. Each open still expires after 15 minutes.
+    pub fn for_browser(
+        &self,
+        principal: String,
+        control: Option<bool>,
+        on_withdraw: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let grant = control.map(|control| Grant {
+            principal,
+            control,
+            shares: Default::default(),
+            until: None,
+        });
+        Self {
+            grant: watch::channel(grant).0,
+            on_withdraw: Some(Arc::new(on_withdraw)),
+            delegated: true,
+            ..self.clone()
+        }
+    }
+
     /// Bind a session to its authenticated identity. Return None when membership
     /// is lost and Some(false) for a view-only device. Drop the sender on disconnect.
     pub fn session(
@@ -439,7 +469,7 @@ impl Policy {
             match mode.as_str() {
                 "status" => {
                     result = Ok(match mine {
-                        Some(g) => g.mode(),
+                        Some(g) => self.mode(g),
                         None => "off",
                     }
                     .into());
@@ -473,6 +503,14 @@ impl Policy {
             }
         });
         result
+    }
+
+    fn mode(&self, g: &Grant) -> &'static str {
+        if self.delegated && g.until.is_none() {
+            if g.control { "control" } else { "view" }
+        } else {
+            g.mode()
+        }
     }
 
     pub fn new(dir: &std::path::Path) -> Self {
@@ -782,7 +820,7 @@ pub mod desktop {
             let permission = grants
                 .as_ref()
                 .filter(|g| g.permits(&ctx.principal, false) && (writable || !g.control))
-                .map_or("off", Grant::mode);
+                .map_or("off", |g| ctx.policy.mode(g));
             Ok(PermissionReport {
                 device: ctx.principal.clone(),
                 permission: permission.into(),
@@ -792,7 +830,15 @@ pub mod desktop {
         /// Surrender only the calling device's own access.
         pub fn revoke(&self) -> Result<(), DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
+            let saved = ctx
+                .policy
+                .on_withdraw
+                .as_ref()
+                .is_none_or(|persist| persist());
             ctx.policy.revoke(&ctx.principal, false);
+            if !saved {
+                return Err(DesktopError::Unavailable);
+            }
             Ok(())
         }
 
@@ -902,6 +948,34 @@ pub mod desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn browser_limits_are_separate_and_the_capture_slot_is_shared() {
+        let host = Policy::default();
+        let view = host.for_browser("ada".into(), Some(false), || true);
+        let control = host.for_browser("bea".into(), Some(true), || true);
+        let (_tx, closed) = watch::channel(());
+        let connect = |policy: &Policy, id: &str| {
+            desktop::Desktop::new(Some(
+                policy.session(id.into(), closed.clone(), || Some(true)),
+            ))
+        };
+        let ada = connect(&view, "ada");
+        let bea = connect(&control, "bea");
+        assert_eq!(ada.access().unwrap().permission, "view");
+        assert_eq!(bea.access().unwrap().permission, "control");
+        assert_eq!(connect(&view, "bea").access().unwrap().permission, "off");
+        assert!(matches!(
+            ada.open("".into(), "control".into(), "".into()),
+            Err(desktop::DesktopError::Denied)
+        ));
+        let _holder = view.slot.clone().try_acquire_owned().unwrap();
+        assert!(control.slot.clone().try_acquire_owned().is_err());
+        ada.revoke().unwrap();
+        assert_eq!(ada.access().unwrap().permission, "off");
+        assert_eq!(bea.access().unwrap().permission, "control");
+        assert_eq!(connect(&host, "ada").access().unwrap().permission, "off");
+    }
+
     #[tokio::test]
     async fn replacement_revokes_old_access_and_drops_pending_transfers() {
         let policy = Policy::default();

@@ -90,10 +90,93 @@ pub struct Locus {
 pub(crate) struct Group {
     state: Mutex<Option<(Machine, Connection)>>,
     desktop: plexus_desktop::Policy,
+    // A computer opts in at startup. This applies only to approved browser
+    // admissions. The independent local agent lease has no such grant.
+    paired_desktop: OnceLock<bool>,
+    screens: Mutex<std::collections::HashMap<String, plexus_desktop::Policy>>,
     local_grants: Mutex<plexus_permissions::Leases<String>>,
 }
 
 impl Group {
+    fn manual_desktop(&self, key: &str) -> bool {
+        self.read(|db| {
+            db.execute(
+                "INSERT OR IGNORE INTO manual_desktop(principal)
+                SELECT principal FROM devices WHERE principal=?1",
+                [key],
+            )?;
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM manual_desktop WHERE principal=?1)",
+                [key],
+                |row| row.get::<_, bool>(0),
+            )
+        })
+        .is_some_and(|r| matches!(r, Ok(true)))
+    }
+
+    // The first browser on older App2 computers predates named devices.
+    // Only accept an unambiguous first enrollment with a stored passkey on
+    // a host that disabled shared-passkey joins. Missing records fail closed.
+    fn paired_limit(&self, key: &str, ceiling: bool) -> Option<bool> {
+        self.read(|db| {
+            db.query_row(
+                "SELECT NOT d.watch_only, p.principal IS NOT NULL,
+                    (SELECT credential FROM pairing WHERE id=1
+                     AND EXISTS(SELECT 1 FROM local_approval_only)
+                     AND NOT EXISTS(SELECT 1 FROM devices x
+                         LEFT JOIN device_passkeys y USING(principal)
+                         WHERE x.principal<>?1 AND y.principal IS NULL))
+                 FROM devices d LEFT JOIN device_passkeys p USING(principal)
+                 WHERE d.principal=?1 AND NOT EXISTS(
+                    SELECT 1 FROM manual_desktop m WHERE m.principal=d.principal)",
+                [key],
+                |r| {
+                    Ok((
+                        r.get::<_, bool>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                    ))
+                },
+            )
+            .map(|(writable, named, old)| {
+                if named {
+                    return Some(writable && ceiling);
+                }
+                // Old enrollments did not record a per-key control decision.
+                // They may only view, even on a control-enabled computer.
+                let first = pairing::enrolled(old.as_deref()?)?;
+                let matched: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM device_passkeys WHERE credential_id=?1)",
+                        [first.credential_id],
+                        |row| row.get(0),
+                    )
+                    .ok()?;
+                (!matched).then_some(false)
+            })
+        })
+        .and_then(Result::ok)
+        .flatten()
+    }
+
+    fn screen(self: &Arc<Self>, key: &str) -> plexus_desktop::Policy {
+        let Some(ceiling) = self.paired_desktop.get().copied() else {
+            return self.desktop.clone();
+        };
+        let mut screens = self.screens.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = screens.get(key) {
+            return p.clone();
+        }
+        let limit = self.paired_limit(key, ceiling);
+        let target = key.to_owned();
+        let group = Arc::downgrade(self);
+        let policy = self.desktop.for_browser(key.to_owned(), limit, move || {
+            group.upgrade().is_some_and(|g| g.manual_desktop(&target))
+        });
+        screens.insert(key.to_owned(), policy.clone());
+        policy
+    }
+
     fn local_lease(&self, key: &str) -> plexus::PeerLease {
         let mut grants = self.local_grants.lock().unwrap_or_else(|e| e.into_inner());
         grants.retain(|_| true);
@@ -186,6 +269,14 @@ impl Locus {
         };
         relay.paired()?;
         Ok(relay)
+    }
+
+    /// Permit already enrolled browsers to use their signed desktop
+    /// grants directly, up to the local limit. Requires the private session,
+    /// device admission and service grant even when the limit allows control.
+    pub fn with_paired_desktop(self, control: bool) -> Self {
+        let _ = self.group.paired_desktop.set(control);
+        self
     }
 
     /// Opt this host into the first-device flow for one exact relying party.
@@ -416,9 +507,11 @@ pub(crate) fn serve_device(
     };
     let (lifetime, closed) = tokio::sync::watch::channel(());
     let viewer = device.clone();
-    let context = group.desktop.session(principal.clone(), closed, move || {
-        device_access::writable(&viewer.group, &viewer.principal)
-    });
+    let context = group
+        .screen(&principal)
+        .session(principal.clone(), closed, move || {
+            device_access::writable(&viewer.group, &viewer.principal)
+        });
     let writer = device.clone();
     let terminal = terminal.clone();
     let server = echo_activation::session_server(

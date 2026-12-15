@@ -38,7 +38,7 @@ cargo build --locked --target-dir target --workspace
 target/debug/locus pair --name laptop --origin http://localhost:43117
 ```
 
-Paste the printed string directly into the enrolling client. The string expires after five minutes. Before enrollment, running the command again rotates the secret. The token carries the public TLS principal, MLS signing key and fingerprint, destination group, origin and one-time secret. By default the local relay keeps a private directory per destination under `~/.local/share/simple-relay`. Both commands accept the same `--data DIR` and `--key-file FILE` overrides.
+Paste the printed string directly into the enrolling client. The string expires after five minutes. Before enrollment, running the command again rotates the secret. The token carries the public TLS principal, MLS signing key and fingerprint, destination group, origin and one-time secret. Named computers use `~/.local/share/locus/computers/NAME`. A matching existing directory under `~/.local/share/simple-relay` or `~/.app2-locus` is reused in place. Ambiguous matches require an explicit data directory. Both commands accept the same `--data DIR` and `--key-file FILE` overrides.
 
 Start the daemon using the service's public TLS pin, the signed-in person's principal, and the service's private door address. These three parameters are provisioned separately from the invitation.
 
@@ -57,6 +57,14 @@ The node owner can explicitly set `RELAY_FIRST_DEVICE_ORIGIN=https://desktop.exa
 The account service authenticates the user and supplies the stored reservation to `RelayStore::first_device(owner, name, pin)`. The connected host checks its pinned relay and refuses replacement once it has an owner. The browser calls `device.pair(invitation, signal, pin)` with the independently stored pin. It checks that pin before WebAuthn, skips duplicate reservation and signs the RLP2 pairing request. Release the matching browser and host together. An old paired directory imports automatically.
 
 ## Authorize a desktop on the node
+
+With App2, `locus connect --name NAME --paired-desktop view` allows a
+verified paired browser with a live signed desktop grant to open the
+screen in one click. Use the same flag with `resume`. The control setting
+also permits keyboard and pointer input when both grants allow it.
+A watch-only browser and earlier unnamed first enrollments are limited
+to view. Explicit local withdrawals survive restart. The raw CLI defaults
+to off. New App2 installations default to view.
 
 On the node, run `relay desktop`. If several nodes are running, select one with `relay desktop --destination NAME`. Match the device code and choose a permission. The local machine key authenticates this operation over the loopback listener.
 
