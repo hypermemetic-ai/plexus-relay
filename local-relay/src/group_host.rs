@@ -1,6 +1,6 @@
 //! Opt-in outbound group connection. The configured App2 origin authenticates
 //! people and projects grants. Only a browser holding the pinned MLS key can
-//! sign an opening. This process mounts no shell, agent tools or desktop.
+//! sign an opening. Only explicitly selected local services are mounted.
 use anyhow::{Result, bail, ensure};
 use ed25519_dalek::{Signer, SigningKey};
 use futures::{FutureExt, SinkExt, StreamExt};
@@ -11,7 +11,8 @@ use plexus_mls::{
 };
 use plexus_permissions::{
     Book, Lease,
-    authority::{AuthorityContext, Boundary, Opening, Rule, Scope},
+    authority::{AuthorityContext, Opening, Scope},
+    computer::{Delegation, Policy, service},
 };
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +26,19 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
+struct Rpc {
+    channel: plexus::Channel,
+    task: tokio::task::JoinHandle<()>,
+    _lifetime: tokio::sync::watch::Sender<()>,
+}
+impl Drop for Rpc {
+    fn drop(&mut self) {
+        self.task.abort()
+    }
+}
 struct Session {
+    workload: String,
+    rpc: Option<Rpc>,
     user: String,
     browser: String,
     input: Channel,
@@ -42,7 +55,12 @@ impl Session {
 }
 struct Host {
     seed: [u8; 32],
-    scopes: [Scope; 2],
+    scopes: [Scope; 6],
+    policy: Policy,
+    modes: std::collections::BTreeSet<String>,
+    issuer: Option<String>,
+    terminal: agent_terminal::AgentTerminal,
+    desktop: plexus_desktop::Policy,
     book: Book,
     prefix: String,
     chat: bool,
@@ -58,27 +76,77 @@ fn random() -> Result<String> {
     Ok(hex::encode(bytes))
 }
 impl Host {
-    fn new(seed: [u8; 32], group: String, chat: bool) -> Result<Self> {
+    fn new(
+        seed: [u8; 32],
+        group: String,
+        mode: &str,
+        dir: &Path,
+        issuer: Option<String>,
+    ) -> Result<Self> {
         let host = principal(&SigningKey::from_bytes(&seed).verifying_key().to_bytes());
-        let scopes = ["chat.read", "chat.write"].map(|method| Scope {
+        let modes: std::collections::BTreeSet<String> = mode.split(',').map(String::from).collect();
+        ensure!(
+            modes.iter().all(|s| s == "connect" || service(s).is_some()),
+            "unknown service"
+        );
+        ensure!(
+            modes.iter().all(|s| s == "connect") || issuer.is_some(),
+            "pin --server-key for all services"
+        );
+        ensure!(!modes.contains("terminal.write") || modes.contains("terminal.read"));
+        ensure!(!modes.contains("desktop.control") || modes.contains("desktop.view"));
+        let chat = modes.contains("chat");
+        let scopes = [
+            "chat.read",
+            "chat.write",
+            "terminal.read.output",
+            "terminal.read.input",
+            "desktop.view.output",
+            "desktop.view.input",
+        ]
+        .map(|method| Scope {
             host: host.clone(),
             group: group.clone(),
             method: method.into(),
             target: Value::Null,
         });
         let book = Book::new(vec![], vec![], |m, t| {
-            if matches!(m, "chat.read" | "chat.write") && t.is_null() {
+            if matches!(
+                m,
+                "chat.read"
+                    | "chat.write"
+                    | "terminal.read.output"
+                    | "terminal.read.input"
+                    | "desktop.view.output"
+                    | "desktop.view.input"
+            ) && t.is_null()
+            {
                 Ok(())
             } else {
                 Err("unmounted".into())
             }
         })
         .map_err(anyhow::Error::msg)?
-        .with_ceiling(move |s, b| s.group == group && s.host == host && (!b.enabled || chat))
+        .with_ceiling({
+            let limits = modes.clone();
+            move |s, b| {
+                s.group == group
+                    && s.host == host
+                    && (!b.enabled || limits.contains(s.method.rsplit_once('.').unwrap().0))
+            }
+        })
         .map_err(|_| anyhow::anyhow!("book"))?;
         Ok(Self {
             seed,
             scopes,
+            issuer,
+            modes,
+            policy: Policy::default(),
+            terminal: agent_terminal::AgentTerminal::new(
+                Box::new(agent_terminal::terminal::pty::Pty),
+                agent_terminal::Programs::load(&dir.join("locus.json"))?,
+            ),
+            desktop: plexus_desktop::Policy::new(dir),
             book,
             chat,
             prefix: random()?,
@@ -89,24 +157,16 @@ impl Host {
         self.sessions.clear();
         self.prefix = random()?;
         let mut revisions = vec![];
+        self.policy = serde_json::from_value(v.clone())?;
         for s in &self.scopes {
-            let mut b = Boundary {
-                enabled: self.chat && v["cap"] == true,
-                ..Default::default()
-            };
-            for a in v["actors"]
-                .as_array()
-                .ok_or_else(|| anyhow::anyhow!("policy"))?
-            {
-                b.members.insert(
-                    a.as_str().ok_or_else(|| anyhow::anyhow!("actor"))?.into(),
-                    Rule {
-                        host_allows: true,
-                        direct: true,
-                        may_delegate: false,
-                    },
-                );
-            }
+            let op = s.method.rsplit_once('.').unwrap().0;
+            let mut b = self
+                .policy
+                .rights(op)
+                .cloned()
+                .unwrap_or_default()
+                .boundary();
+            b.enabled &= self.modes.contains(op);
             let rev = self
                 .book
                 .boundary(s)
@@ -118,7 +178,9 @@ impl Host {
                     .map_err(|_| anyhow::anyhow!("policy update"))?,
             );
         }
-        Ok(json!({"prefix":self.prefix,"revisions":revisions,"chat":self.chat}))
+        Ok(
+            json!({"prefix":self.prefix,"revisions":&revisions[..2],"terminal.read":&revisions[2..4],"desktop.view":&revisions[4..],"modes":self.modes,"chat":self.chat}),
+        )
     }
     fn open(&mut self, id: &str, user: &str, browser: &str, v: &Value) -> Result<Value> {
         ensure!(
@@ -128,6 +190,37 @@ impl Host {
                 && id.starts_with(&self.prefix)
                 && id.bytes().all(|b| b.is_ascii_hexdigit())
         );
+        let workload = v["workload"].as_str().unwrap_or("chat");
+        let base = match workload {
+            "chat" => 0,
+            "terminal.read" => 2,
+            "desktop.view" => 4,
+            _ => bail!("unknown workload"),
+        };
+        let host = &self.scopes[0].host;
+        ensure!(
+            self.modes.contains(workload) && self.policy.permits(workload, user, browser, host)
+        );
+        let permit = if let Some(issuer) = &self.issuer {
+            let d: Delegation = serde_json::from_value(v["delegation"].clone())?;
+            let mut permit = d
+                .check(issuer, id.into(), host, user, browser)
+                .map_err(|_| anyhow::anyhow!("signature"))?;
+            ensure!(
+                permit.group == self.scopes[0].group
+                    && permit.generation == self.policy.generation
+                    && permit.revision == self.policy.revision
+            );
+            permit.operations.retain(|op| {
+                self.modes.contains(op)
+                    && self.policy.permits(op, user, browser, host)
+                    && op.split('.').next() == workload.split('.').next()
+            });
+            ensure!(permit.operations.contains(workload));
+            Some(permit)
+        } else {
+            bail!("missing issuer")
+        };
         let client: [u8; 32] = hex::decode(browser.strip_prefix("key:").unwrap_or(""))?
             .try_into()
             .map_err(|_| anyhow::anyhow!("client"))?;
@@ -135,11 +228,16 @@ impl Host {
             &Caller::new(browser),
             Lease::until(sleep(Duration::from_secs(300))),
         );
-        for actor in [user, &self.scopes[0].host, "app:menger", "agent:inbox"] {
+        for actor in [
+            user,
+            &self.scopes[0].host,
+            "app:menger",
+            service(workload).unwrap(),
+        ] {
             ctx.include(&Caller::new(actor));
         }
         let accept = |index: usize, dir, key: &str| -> Result<_> {
-            let scope = &self.scopes[index];
+            let scope = &self.scopes[index + base];
             let o: Opening = serde_json::from_value(v[key]["opening"].clone())?;
             ensure!(o.nonce == format!("{id}.{}", scope.method));
             let r = Resource {
@@ -159,9 +257,33 @@ impl Host {
         };
         let (output, read) = accept(0, Direction::Read, "read")?;
         let (input, write) = accept(1, Direction::Write, "write")?;
+        let rpc = if base != 0 {
+            let (channel, wire) = plexus::pair();
+            let (life, closed) = tokio::sync::watch::channel(());
+            let server = plexus_locus::computer::server(
+                permit.unwrap(),
+                self.terminal.clone(),
+                self.desktop.clone(),
+                closed,
+            );
+            let run = server.serve_as(wire, Caller::new(browser));
+            let lease = input.lease().unwrap();
+            let task = tokio::spawn(async move {
+                tokio::select! {_=run=>{},_=lease.revoked()=>{}}
+            });
+            Some(Rpc {
+                channel,
+                task,
+                _lifetime: life,
+            })
+        } else {
+            None
+        };
         self.sessions.insert(
             id.into(),
             Session {
+                workload: workload.into(),
+                rpc,
                 user: user.into(),
                 browser: browser.into(),
                 input,
@@ -171,7 +293,7 @@ impl Host {
         );
         Ok(json!({"read":read,"write":write}))
     }
-    fn request(&mut self, v: &Value) -> Result<Value> {
+    async fn request(&mut self, v: &Value) -> Result<Value> {
         let op = field(v, "op")?;
         if op == "policy" {
             return self.policy(v);
@@ -190,6 +312,35 @@ impl Host {
             .get_mut(id)
             .ok_or_else(|| anyhow::anyhow!("expired"))?;
         ensure!(s.user == user && s.browser == browser && s.live());
+        ensure!(s.workload == v["workload"].as_str().unwrap_or("chat"));
+        if let Some(rpc) = s.rpc.as_mut() {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            match op {
+                "send" => {
+                    let data = s.input.open(&hex::decode(field(v, "frame")?)?)?;
+                    let bytes = STANDARD.decode(data)?;
+                    ensure!(bytes.len() <= 100000);
+                    rpc.channel.send.send(bytes.into()).await?;
+                    return Ok(json!({"received":true}));
+                }
+                "poll" => {
+                    let frame =
+                        match timeout(Duration::from_millis(8), rpc.channel.receive.next()).await {
+                            Err(_) => None,
+                            Ok(Some(Ok(bytes))) => {
+                                ensure!(bytes.len() <= 100000);
+                                Some(hex::encode(
+                                    s.output.seal(STANDARD.encode(bytes).as_bytes())?,
+                                ))
+                            }
+                            _ => bail!("closed"),
+                        };
+                    return Ok(json!({"frame":frame}));
+                }
+                "close" => {}
+                _ => bail!("unmounted"),
+            }
+        }
         match op {
             "send" => {
                 let text = String::from_utf8(s.input.open(&hex::decode(field(v, "frame")?)?)?)?;
@@ -212,15 +363,41 @@ impl Host {
             .get_mut(field(&v, "id")?)
             .ok_or_else(|| anyhow::anyhow!("expired"))?;
         let text = field(&v, "text")?;
-        ensure!(s.live() && s.queue.len() < 32 && !text.is_empty() && text.len() <= 4096);
+        ensure!(
+            s.rpc.is_none()
+                && s.live()
+                && s.queue.len() < 32
+                && !text.is_empty()
+                && text.len() <= 4096
+        );
         s.queue
             .push_back(hex::encode(s.output.seal(text.as_bytes())?));
         Ok(())
     }
 }
 
-pub async fn run(origin: &str, group: &str, path: &Path, mode: &str) -> Result<()> {
-    ensure!(matches!(mode, "chat" | "connect"));
+pub async fn run(
+    origin: &str,
+    group: &str,
+    path: &Path,
+    mode: &str,
+    dir: &Path,
+    issuer: Option<String>,
+) -> Result<()> {
+    let seed = std::fs::read(path)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("expected 32 byte seed"))?;
+    serve(origin, group, seed, mode, dir, issuer, None).await
+}
+pub async fn serve(
+    origin: &str,
+    group: &str,
+    seed: [u8; 32],
+    mode: &str,
+    dir: &Path,
+    issuer: Option<String>,
+    terminal: Option<agent_terminal::AgentTerminal>,
+) -> Result<()> {
     let mut url = url::Url::parse(origin)?;
     ensure!(
         url.path() == "/"
@@ -237,10 +414,10 @@ pub async fn run(origin: &str, group: &str, path: &Path, mode: &str) -> Result<(
     url.set_scheme(scheme)
         .map_err(|_| anyhow::anyhow!("scheme"))?;
     url.set_path("/group-host/v1");
-    let seed = std::fs::read(path)?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("expected 32 byte seed"))?;
-    let mut h = Host::new(seed, group.into(), mode == "chat")?;
+    let mut h = Host::new(seed, group.into(), mode, dir, issuer)?;
+    if let Some(shared) = terminal {
+        h.terminal = shared;
+    }
     let (mut ws, _) = connect_async_with_config(
         url.as_str(),
         Some(WebSocketConfig::default().max_message_size(Some(512 * 1024))),
@@ -273,17 +450,19 @@ pub async fn run(origin: &str, group: &str, path: &Path, mode: &str) -> Result<(
             }
         }
     });
+    let mut last = std::time::Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-        _=tick.tick()=>h.sessions.retain(|_,s|s.live()),
+        _=tick.tick()=>{ensure!(last.elapsed().as_secs()<6,"heartbeat expired");h.sessions.retain(|_,s|s.live())},
         Some(line)=rx.recv()=>if h.reply(&line).is_err(){eprintln!("reply refused")},
+
         msg=ws.next()=>{
         let Some(msg)=msg else{bail!("disconnected")};
         match msg? {
-        Message::Text(t)=>{
+        Message::Text(t)=>{last=std::time::Instant::now();
         let v:Value=serde_json::from_str(&t)?;
-        let result=match h.request(&v){Ok(data)=>json!({"ok":data}),Err(_) if v["op"]=="policy"=>bail!("invalid policy"),Err(_)=>json!({"denied":true})};
+        let result=match h.request(&v).await{Ok(data)=>json!({"ok":data}),Err(_) if v["op"]=="policy"=>bail!("invalid policy"),Err(_)=>json!({"denied":true})};
         timeout(Duration::from_secs(10),ws.send(Message::text(result.to_string()))).await??;
         },
         Message::Close(_)=>bail!("disconnected"),

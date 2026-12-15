@@ -1379,7 +1379,7 @@ mod tests {
                     },
                 )];
                 while let Ok(link) = machine.accept().await {
-                    if let Some(session) = serve_device(&group, &terminal, &services, link) {
+                    if let Some(session) = serve_device(&group, &terminal, &services, link, None) {
                         tokio::spawn(session);
                     }
                 }

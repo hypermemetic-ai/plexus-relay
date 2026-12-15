@@ -37,14 +37,35 @@ impl Chat {
         read: bool,
         revision: u32,
         now: u32,
+        workload: Option<String>,
     ) -> Result<Chat, JsValue> {
         let mut endpoint =
             Endpoint::with_key(b"workload-client", seed.try_into().map_err(deny)?).map_err(deny)?;
         let package = endpoint.key_package().map_err(deny)?;
         let me = principal(seed)?;
-        let mut actors = vec![me.as_str(), user, host, "app:menger", "agent:inbox"];
+        let (method, service) = match workload.as_deref().unwrap_or("chat") {
+            "chat" => (if read { "chat.read" } else { "chat.write" }, "agent:inbox"),
+            "terminal.read" => (
+                if read {
+                    "terminal.read.output"
+                } else {
+                    "terminal.read.input"
+                },
+                "service:terminal",
+            ),
+            "desktop.view" => (
+                if read {
+                    "desktop.view.output"
+                } else {
+                    "desktop.view.input"
+                },
+                "service:desktop",
+            ),
+            _ => return Err(deny(())),
+        };
+        let mut actors = vec![me.as_str(), user, host, "app:menger", service];
         actors.sort();
-        let method = if read { "chat.read" } else { "chat.write" };
+
         let scope = format!(
             r#"{{"group":{},"host":{},"method":{},"target":null}}"#,
             json!(group),
