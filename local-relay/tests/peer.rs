@@ -3,10 +3,10 @@
 mod paired;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::future::LocalBoxFuture;
-use plexus_locus::Locus;
 use paired::Paired;
 use plexus::tls::{Dial, Identity};
 use plexus::{Caller, Connection, PeerInterface, Server, peer};
+use plexus_locus::Locus;
 use rusqlite::Connection as Sql;
 use serde_json::{Value, json};
 use simple_relay::door::{IDLE_PROBE, RPC_TIMEOUT, door_interface, relay_door::RelayDoor};
@@ -770,13 +770,12 @@ async fn hundred_connected_relays_keep_their_own_logs_outside_the_tree() {
     }
 }
 
-/// LTRANSPORT-12, "a device paired before": a directory the build before
-/// plexus-mls paired (its device pinned as `mls:<identity>`, set watch-only)
-/// is imported at the daemon's first start. The device connects through the
-/// relay with no pairing again, is listed and served as its key, and is still
-/// watch-only.
+/// Import preserves the leaf and watch-only bit. The stand-alone relay has
+/// no App2 policy issuer. The old single-layer MLS peer must fail closed
+/// both before and after the local owner allows input. The App2 integration
+/// tests cover a current authorized paired browser on a private workload.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_device_paired_before_connects_as_its_key_and_keeps_its_permission() {
+async fn a_paired_device_keeps_its_identity_but_needs_an_issuer_and_private_session() {
     let f = Fixture::new();
     let (_service, url) = f.start(&[ALICE]).await;
     let alice = person(&url, ALICE).await;
@@ -814,8 +813,13 @@ async fn a_device_paired_before_connects_as_its_key_and_keeps_its_permission() {
     let link = timeout(WAIT, member.connect()).await.unwrap().unwrap();
     let (conn, driver) = Connection::new(link.channel, Some(plexus_locus::echo::HASH));
     tokio::spawn(driver);
-    let reply = call(&conn, "echo.say", json!({"text":"again"})).await;
-    assert_eq!(reply, json!({"text":"again","caller":device}));
+    let rejected = timeout(WAIT, conn.call("echo.say", json!({"text":"again"})))
+        .await
+        .unwrap();
+    assert!(
+        rejected.is_err(),
+        "an old MLS connection has no signed service grant"
+    );
 
     let relay = |args: &[&str]| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_relay"))
@@ -834,7 +838,18 @@ async fn a_device_paired_before_connects_as_its_key_and_keeps_its_permission() {
         String::from_utf8(out.stdout).unwrap()
     };
     assert_eq!(relay(&["devices"]), format!("{device}\n"));
-    // Watch-only, as it was: the listed program does not start, until allowed.
+    // A local edit updates the enrolled leaf, and cannot promote the stale link.
+    let watch_only = || {
+        Sql::open(folder.join("mls.db"))
+            .unwrap()
+            .query_row(
+                "SELECT watch_only FROM devices WHERE principal=?1",
+                [&device],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+    assert!(watch_only());
     let start = json!({"kind":"true","cwd":folder});
     let refused = timeout(WAIT, conn.call("locus.start", start.clone()))
         .await
@@ -844,13 +859,18 @@ async fn a_device_paired_before_connects_as_its_key_and_keeps_its_permission() {
     let started = timeout(WAIT, conn.call("locus.start", start))
         .await
         .unwrap();
-    assert!(started.is_ok(), "{started:?}");
+    assert!(!watch_only());
+    assert!(
+        started.is_err(),
+        "the local edit must not authorize a service by itself"
+    );
 }
 
-/// Exercise all three binaries with an already enrolled Axon signing key.
+/// An imported Axon identity can no longer claim diagnostic privileges
+/// merely by reaching a paired computer through the public relay.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires AXON_BIN built with --features mls"]
-async fn axon_reaches_the_daemon_after_a_legacy_import() {
+async fn axon_cannot_inherit_an_echo_grant_after_a_legacy_import() {
     let f = Fixture::new();
     let (_service, url) = f.start(&[ALICE]).await;
     let alice = person(&url, ALICE).await;
@@ -896,11 +916,13 @@ async fn axon_reaches_the_daemon_after_a_legacy_import() {
     .await
     .unwrap()
     .unwrap();
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hello"));
+    let reason = String::from_utf8_lossy(&out.stderr).to_lowercase();
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        reason.contains("closed")
+            || reason.contains("disconnected")
+            || reason.contains("session to laptop ended"),
+        "{reason}"
     );
-    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(reply, json!({"text":"hello", "caller":owner.principal()}));
 }

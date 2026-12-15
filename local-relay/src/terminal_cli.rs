@@ -68,31 +68,32 @@ pub async fn listen(dir: &Path, me: &Identity, server: Arc<Server>) -> io::Resul
 
 /// Without an explicit destination the shorthand selects the sole running
 /// daemon in the normal data directory. Stale port files are unlocked.
-pub fn running(root: &Path) -> io::Result<PathBuf> {
+pub fn running(root: &Path) -> io::Result<Option<PathBuf>> {
     let mut found = None;
     for entry in root.read_dir()? {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let dir = entry.path();
-        match File::open(dir.join(LOCK)) {
-            Ok(file) => match file.try_lock_shared() {
-                Err(TryLockError::WouldBlock) => {
-                    if found.replace(dir).is_some() {
-                        return Err(io::Error::other(
-                            "choose a relay with --destination or --data",
-                        ));
-                    }
-                }
-                Err(TryLockError::Error(e)) => return Err(e),
-                Ok(()) => {}
-            },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if entry.file_type()?.is_dir()
+            && active(&entry.path())?
+            && found.replace(entry.path()).is_some()
+        {
+            return Err(io::Error::other(
+                "choose a computer with --destination or --data",
+            ));
         }
     }
-    found.ok_or_else(|| io::Error::other("no running local relay"))
+    Ok(found)
+}
+
+pub fn active(dir: &Path) -> io::Result<bool> {
+    match File::open(dir.join(LOCK)) {
+        Ok(file) => match file.try_lock_shared() {
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(e),
+            Ok(()) => Ok(false),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn connect(dir: &Path, me: &Identity) -> io::Result<Connection> {

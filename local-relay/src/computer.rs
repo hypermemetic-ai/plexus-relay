@@ -79,15 +79,12 @@ pub fn server(
 ) -> std::sync::Arc<Server> {
     let write = permit.operations.contains("terminal.write");
     let control = permit.operations.contains("desktop.control");
-    let ctx = if permit.operations.contains("desktop.view") {
-        let mode = if control { "control" } else { "view" };
-        desktop
-            .access(permit.browser.clone(), mode.into(), || Some(control))
-            .ok()
-            .map(|_| desktop.session(permit.browser.clone(), closed, move || Some(control)))
-    } else {
-        None
-    };
+    let ctx =
+        (workload == "desktop.view" && permit.operations.contains("desktop.view")).then(|| {
+            desktop
+                .for_browser(permit.browser.clone(), Some(control), || true)
+                .session(permit.browser.clone(), closed, move || Some(control))
+        });
     crate::echo_activation::session_server(terminal.with_write_access(move || write), ctx, |s| {
         gate(s, &terminal, permit, workload, session, lease)
     })
