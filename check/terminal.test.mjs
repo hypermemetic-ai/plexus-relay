@@ -222,7 +222,20 @@ test("unlisted program and folder never start, a watch-only device cannot type, 
     });
     const device = (await m.owner("devices")).stdout.trim();
     assert.match(device,/^key:[0-9a-f]{64}$/);
+    // A local downgrade retires the whole write-capable session. It also
+    // ends any read that was using the old permit.
     await m.owner("watch-only",device);
+    await m.page.evaluate(async () => {
+      try { while (!(await frames.next()).done) {} }
+      catch (error) { if (!/ended|closed|unknown/i.test(error.message)) throw error; }
+    });
+    await assert.rejects(m.page.evaluate(() => terms.write(id,new TextEncoder().encode("forbidden-old\n"))));
+    await m.connect();
+    assert.equal(await m.page.evaluate(() => session.canWrite), false);
+    await m.page.evaluate(async () => {
+      window.frames = terms.follow(id)[Symbol.asyncIterator]();
+      if ((await frames.next()).value.frame.tag !== "screen") throw Error("missing read-only screen");
+    });
     await assert.rejects(m.page.evaluate(() => terms.write(id,new TextEncoder().encode("forbidden-watch\n"))));
     await assert.rejects(m.page.evaluate(cwd => terms.start("demo",cwd),m.cwd));
     terminal.type("watch-visible");

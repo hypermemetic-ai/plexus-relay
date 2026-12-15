@@ -1,3 +1,4 @@
+import {fileURLToPath} from "node:url";
 import {WebSocketServer} from "ws";
 import {once} from "node:events";
 import {spawn} from "node:child_process";
@@ -17,7 +18,7 @@ test("host enforces every actor, local ceiling, signed intent, live revocation a
  t.after(()=>{server.close();rmSync(dir,{recursive:true})});
  await once(server,"listening");
  for (const mode of ["connect","chat"]) {
- const p=spawn(process.env.LOCUS??"../target/debug/locus",["group","--origin","http://127.0.0.1:"+server.address().port,"--group",group,"--key-file",dir+"/key","--mode",mode,"--server-key",issuer],{env:{...process.env,PLEXUS_DATA:dir}});
+ const p=spawn(process.env.LOCUS??fileURLToPath(new URL("../target/debug/locus",import.meta.url)),["group","--origin","http://127.0.0.1:"+server.address().port,"--group",group,"--key-file",dir+"/key","--mode",mode,"--server-key",issuer],{env:{...process.env,PLEXUS_DATA:dir}});
  p.stderr.pipe(process.stderr);
  t.after(()=>p.kill());
  const [ws]=await once(server,"connection");

@@ -1,5 +1,6 @@
 import { Codec, Connection, type Channel } from "./plexus-rt.ts";
 import { EchoClient } from "./echo.plexus.ts";
+import { PrivateLink } from "./paired.ts";
 import { Terminals } from "./terminals.ts";
 
 // Every field below is inside one MLS private message. Only a complete
@@ -101,11 +102,12 @@ type Logs = {
 };
 
 export async function openLocal(
-  logs: Logs, identity: Uint8Array, key: Uint8Array, signal: AbortSignal,
+  logs: Logs, identity: Uint8Array, key: Uint8Array, signal: AbortSignal, machine: string,
 ) {
   const codec = await Codec.load();
   signal.throwIfAborted();
   const abort = new AbortController();
+  const inner = new PrivateLink(machine, key);
   const nonce = crypto.getRandomValues(new Uint8Array(16));
   let session: Uint8Array | undefined;
   let receive!: (frame: Uint8Array) => void;
@@ -126,6 +128,7 @@ export async function openLocal(
     for (const entry of flight) clearTimeout(entry.timer);
     flight.length = 0;
     outgoing.clear();
+    inner.free();
     pieces = [];
     closed("Local call outcome unknown (" + reason + ")");
   }
@@ -191,12 +194,12 @@ export async function openLocal(
       if (!windowed || (method !== "locus.watch" && taken < 4)) return 1;
       return Math.max(1, Math.min(256, Math.floor(fragmentLimit / largest)));
     },
-    receive(on) { receive = on; },
+    receive(on) { receive = frame => inner.receive(frame, on); },
     closed(on) { closed = on; },
     protocolError: end,
     send(frame) {
       if (abort.signal.aborted) return;
-      try { outgoing.push(frame); void pump(); }
+      try { inner.send(frame, part => outgoing.push(part)); void pump(); }
       catch (err) { failed(err); }
     },
   };
@@ -213,6 +216,8 @@ export async function openLocal(
       const op = bytes[4], id = bytes.subarray(5, 21);
       if (op === READY && bytes.length === 37 && !session && nonce.every((b, i) => b === id[i])) {
         session = bytes.slice(21);
+        outgoing.push(inner.request());
+        void pump();
         // Older machines ignore this offer and keep sending single fragments.
         void logs.post(packet(WINDOW, session)).catch(failed);
         continue;
@@ -263,9 +268,11 @@ export async function openLocal(
   try {
     void logs.post(packet(OPEN, nonce, key, identity)).catch(failed);
     await connection.ready;
+    const access = await connection.call("computer.access", {});
     clearTimeout(timer);
     monitor = setTimeout(checkConnection, 2000);
     return {
+      canWrite: !!access && typeof access === "object" && "canWrite" in access && access.canWrite === true,
       echo: new EchoClient(connection),
       signaling: connection,
       signal: abort.signal,

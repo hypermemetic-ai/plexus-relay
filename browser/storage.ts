@@ -100,7 +100,7 @@ function encryption(inner: CryptoKey, outer: CryptoKey, id: string) {
 // before opening the strict write transaction, since awaiting it would close IDB.
 export class DeviceStore {
   readonly id: string;
-  constructor(user: string, name: string) {
+  constructor(user: string | readonly string[], name: string) {
     this.id = JSON.stringify([user, name]);
   }
   async lock<T>(name: string, run: () => Promise<T>): Promise<T> {
@@ -175,8 +175,10 @@ export class DeviceStore {
       if (!row) throw new Error("Missing device");
       const cipher = encryption(row.key, await fileKey(this.id, false), this.id);
       const state: DeviceState = await cipher.open("state", row);
-      if (!state.joined) throw new Error("Device is not paired");
-      const label = (slot: string) => JSON.stringify(["draft", state.mlsKey, slot]);
+      const [owner] = JSON.parse(this.id);
+      const access = Array.isArray(owner) && owner[0] === "access";
+      if (!state.joined && !access) throw new Error("Device is not paired");
+      const label = (slot: string) => JSON.stringify([access ? "access-draft" : "draft", state.mlsKey, slot]);
       return {
         async seal(slot: string, value: unknown) {
           const { iv, data } = await cipher.seal(label(slot), value);

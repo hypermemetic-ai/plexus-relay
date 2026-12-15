@@ -74,18 +74,21 @@ test("sealed echo.say and echo.count return as the MLS caller and leave no clear
     const {identity,key} = await new DeviceStore(user,name).run((endpoint,s) => ({result:{identity:s.identity,
       key:Array.from(endpoint().key(), b => b.toString(16).padStart(2,"0")).join("")}}));
     const reply = await session.echo.say(argument);
-    // Independently identify which real MLS entries opened to item frames.
-    // Each small item fits a single final fragment; ACKs and ends also occupy rows.
-    const codec = await Codec.load(), itemEntries = [], rows = [];
-    // The page opens the outbox with open_from_at, to check the sender (PASSKEY-6).
+    // Keep the association from the outer row to its inner private
+    // message. The inner open runs later and uses its own sequence.
+    const codec = await Codec.load(), itemEntries = [], rows = [], outer = new Map();
     const open = Client.prototype.open_from_at;
     Client.prototype.open_from_at = function (ciphertext,offset) {
       const opened = open.call(this,ciphertext,offset);
       const bytes = opened.plaintext;
-      if (bytes[4] === 3 && bytes[21] === 1) {
-        const frame = bytes.subarray(22);
+      if (bytes[0] === 255 && bytes[4] === 3 && bytes[21] === 1) {
+        const privateMessage = bytes.subarray(22);
+        if (new TextDecoder().decode(privateMessage).includes(item)) throw Error("outer group saw item");
+        outer.set(privateMessage.toBase64(), {offset:Number(offset),sealed:ciphertext.toBase64()});
+      } else if (bytes[0] === 1 && outer.has(ciphertext.toBase64())) {
+        const frame = bytes.subarray(1);
         if (codec.read(frame) === Kind.item && codec.body(frame)?.text === item) {
-          itemEntries.push({index:codec.body(frame).index,offset:Number(offset),sealed:ciphertext.toBase64()});
+          itemEntries.push({index:codec.body(frame).index,...outer.get(ciphertext.toBase64())});
         }
       }
       return opened;
@@ -113,7 +116,10 @@ test("sealed echo.say and echo.count return as the MLS caller and leave no clear
     query(f.localDb(name), "SELECT position AS n FROM mls").n === stats(f,0).last);
   await f.stopService();
   const {stores,links} = artifacts(f.dir,f.logPath);
-  inspectMarks(stores, ["echo.say","echo.count",observed.hash,argument,item,observed.reply.caller], clear);
+  // The directory receives the authenticated browser key on computer.permit.
+  // It must still see no service names, interface hash or application content.
+  assert.ok(links["door.received"].some(bytes => bytes.includes(observed.reply.caller)));
+  inspectMarks(stores, ["echo.say","echo.count",observed.hash,argument,item], clear);
   checkPath(rows,links);
 });
 
@@ -253,7 +259,7 @@ test("unsealed input and MLS ciphertext replayed at fresh offsets open no call",
   // The service deduplicates an ordinary retry. Model a dishonest log that
   // returns the real old ciphertext again at a new offset. Each distinct
   // carrier goes through the public API and wakes the real delivery task.
-  const db = new DatabaseSync(join(f.dir,"relay.db"));
+  const db = new DatabaseSync(join(f.dir,"relay.db"), {timeout: 5000});
   let last = forged;
   try {
     for (const row of captured) {
@@ -300,7 +306,7 @@ test("a replay in the outbox ends the call unknown and a new channel passes its 
   await connect(f.page);
   await f.page.evaluate(() => session.echo.say("control"));
   const last = await stableOutbox(f);
-  const db = new DatabaseSync(join(f.dir, "relay.db"));
+  const db = new DatabaseSync(join(f.dir, "relay.db"), {timeout: 5000});
   try {
     // The untrusted store substitutes the session's already-consumed READY
     // ciphertext at the next genuine outbox offset.
@@ -325,7 +331,7 @@ test("a same-turn burst shares one sealed batch and replies retain their callers
     const packets = [];
     const seal = Client.prototype.seal_bytes;
     Client.prototype.seal_bytes = function (bytes) {
-      if (bytes[4] === 3 || bytes[4] === 7) packets.push(bytes[4]);
+      if (bytes[0] === 255 && (bytes[4] === 3 || bytes[4] === 7)) packets.push(bytes[4]);
       return seal.call(this, bytes);
     };
     try {

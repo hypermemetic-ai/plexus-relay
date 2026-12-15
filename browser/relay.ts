@@ -502,9 +502,9 @@ export async function openDevice(connection: Connection, user: string, destinati
     const until = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
     const release = await store.reader();
     try {
-      const { identity, key } = await store.run((endpoint, state) => {
-        if (!state.joined) throw new Error("Device has not joined");
-        return { result: { identity: decode(state.identity), key: endpoint().key() } };
+      const { identity, key, machine } = await store.run((endpoint, state) => {
+        if (!state.joined || !state.admissionKey) throw new Error("Device has not joined");
+        return { result: { identity: decode(state.identity), key: endpoint().key(), machine:state.admissionKey } };
       });
       return await openLocal({
         post,
@@ -519,7 +519,7 @@ export async function openDevice(connection: Connection, user: string, destinati
           const page = await relay.find(user, destination, undefined, 1);
           return page.items[0]?.connected === true;
         },
-      }, identity, key, until);
+      }, identity, key, until, machine);
     } catch (err) {
       release();
       throw err;
