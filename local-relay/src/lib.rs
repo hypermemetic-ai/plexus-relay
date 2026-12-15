@@ -117,19 +117,22 @@ impl Group {
     // The first browser on older App2 computers predates named devices.
     // Only accept an unambiguous first enrollment with a stored passkey on
     // a host that disabled shared-passkey joins. Missing records fail closed.
-    fn paired_limit(&self, key: &str, ceiling: bool) -> Option<bool> {
+    fn paired_limit(&self, key: &str, default_control: bool) -> Option<bool> {
         self.read(|db| {
             db.query_row(
-                "SELECT NOT d.watch_only, p.principal IS NOT NULL,
+                "SELECT (NOT d.watch_only) AND COALESCE(c.control, ?2),
+                    p.principal IS NOT NULL,
                     (SELECT credential FROM pairing WHERE id=1
                      AND EXISTS(SELECT 1 FROM local_approval_only)
                      AND NOT EXISTS(SELECT 1 FROM devices x
                          LEFT JOIN device_passkeys y USING(principal)
                          WHERE x.principal<>?1 AND y.principal IS NULL))
                  FROM devices d LEFT JOIN device_passkeys p USING(principal)
-                 WHERE d.principal=?1 AND NOT EXISTS(
+                 LEFT JOIN desktop_choices c USING(principal)
+                 WHERE d.principal=?1 AND (c.principal IS NULL OR c.credential_id=p.credential_id)
+                 AND NOT EXISTS(
                     SELECT 1 FROM manual_desktop m WHERE m.principal=d.principal)",
-                [key],
+                plexus_mls::rusqlite::params![key, default_control],
                 |r| {
                     Ok((
                         r.get::<_, bool>(0)?,
@@ -140,7 +143,7 @@ impl Group {
             )
             .map(|(writable, named, old)| {
                 if named {
-                    return Some(writable && ceiling);
+                    return Some(writable);
                 }
                 // Old enrollments did not record a per-key control decision.
                 // They may only view, even on a control-enabled computer.
@@ -160,14 +163,14 @@ impl Group {
     }
 
     fn screen(self: &Arc<Self>, key: &str) -> plexus_desktop::Policy {
-        let Some(ceiling) = self.paired_desktop.get().copied() else {
+        let Some(default_control) = self.paired_desktop.get().copied() else {
             return self.desktop.clone();
         };
         let mut screens = self.screens.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = screens.get(key) {
             return p.clone();
         }
-        let limit = self.paired_limit(key, ceiling);
+        let limit = self.paired_limit(key, default_control);
         let target = key.to_owned();
         let group = Arc::downgrade(self);
         let policy = self.desktop.for_browser(key.to_owned(), limit, move || {
@@ -272,7 +275,8 @@ impl Locus {
     }
 
     /// Permit already enrolled browsers to use their signed desktop
-    /// grants directly, up to the local limit. Requires the private session,
+    /// grants directly. The local owner can override this default for one
+    /// named browser. Requires the private session,
     /// device admission and service grant even when the limit allows control.
     pub fn with_paired_desktop(self, control: bool) -> Self {
         let _ = self.group.paired_desktop.set(control);

@@ -29,10 +29,12 @@ locus devices | audit [--destination NAME]
 locus watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
 locus share DEVICE --mode clipboard|file < input
 locus axon KEY --mode observe,changes,recall,input,inspect [--destination NAME]
-locus desktop [DEVICE] [--mode off|view|control|admin|observations|observe|changes|recall|no-observe|no-changes|no-recall|input|no-input|inspect|no-inspect|supervise|no-supervise] [--destination NAME]
+locus desktop [DEVICE] [--mode off|view|control|remember-view|remember-control|admin|observations|observe|changes|recall|no-observe|no-changes|no-recall|input|no-input|inspect|no-inspect|supervise|no-supervise] [--destination NAME]
 All commands accept --data DIR. Named computers use ~/.local/share/locus/computers/NAME.
 Connect and resume reuse that private identity. --paired-desktop off|view|control sets
-the local limit for approved paired browsers with a current signed desktop grant.";
+the local default for paired browsers with a current signed desktop grant.
+Use remember-view or remember-control for one named browser across restarts.
+Off revokes that browser. Temporary view and control expire after 15 minutes.";
 
 fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {
     if let Some(file) = explicit {
@@ -521,26 +523,28 @@ fn prompt(label: &str) -> io::Result<String> {
 
 async fn setup_desktop(conn: plexus::Connection) -> io::Result<()> {
     let owner = Devices::client(conn);
-    let mut devices = owner.list().await.map_err(io::Error::other)?;
-    // Named passkeys append a tab and display name. Only the verified key
-    // belongs in the matching code and the node's permission request.
-    for device in &mut devices {
-        if let Some(end) = device.find('\t') {
-            device.truncate(end);
-        }
-    }
+    let devices = owner.list().await.map_err(io::Error::other)?;
+    // Labels are untrusted. Only the verified key belongs in the code and
+    // the authorization request. An unnamed browser can never be remembered.
+    let devices: Vec<_> = devices
+        .iter()
+        .map(|entry| match entry.split_once('\t') {
+            Some((key, _)) => (key, true),
+            None => (entry.as_str(), false),
+        })
+        .collect();
     if devices.is_empty() {
         return Err(io::Error::other("Pair a device first."));
     }
     println!("Match the browser code before granting access.");
-    for (i, device) in devices.iter().enumerate() {
+    for (i, (device, _)) in devices.iter().enumerate() {
         let key = device
             .strip_prefix("key:")
             .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| io::Error::other("Invalid device key"))?;
         println!("{}  {}-{}", i + 1, &key[..8], &key[56..]);
     }
-    let device = if devices.len() == 1 {
+    let &(device, named) = if devices.len() == 1 {
         &devices[0]
     } else {
         let choice = prompt("Choose the matching device number")?;
@@ -552,30 +556,41 @@ async fn setup_desktop(conn: plexus::Connection) -> io::Result<()> {
             .ok_or_else(|| io::Error::other("No device selected"))?
     };
     let current = owner
-        .desktop(device.clone(), "status".into())
+        .desktop(device.to_owned(), "status".into())
         .await
         .map_err(io::Error::other)?;
-    println!("Current access is {current}. A new grant replaces the previous device’s access.");
+    println!("Current desktop access is {current}. Check the matching browser code above.");
     println!("1  View for 15 minutes");
     println!("2  View and control for 15 minutes");
-    println!("3  Desktop admin — start 15-minute sessions until revoked or this node restarts");
+    println!("3  View and control until revoked or this node restarts");
     println!("4  Revoke access");
-    let mode = match prompt("Choose 1–4, or press Enter to cancel")?.as_str() {
+    if named {
+        println!("With paired desktop enabled, remember this browser across restarts");
+        println!("5  Remember view only");
+        println!("6  Remember view and control");
+    }
+    let mode = match prompt("Choose a number, or press Enter to cancel")?.as_str() {
         "1" => "view",
         "2" => "control",
         "3" => "admin",
         "4" => "off",
+        "5" if named => "remember-view",
+        "6" if named => "remember-control",
         _ => {
             println!("No changes made.");
             return Ok(());
         }
     };
     owner
-        .desktop(device.clone(), mode.into())
+        .desktop(device.to_owned(), mode.into())
         .await
         .map_err(io::Error::other)?;
     if mode == "off" {
         println!("Access revoked.");
+    } else if mode.starts_with("remember-") {
+        println!(
+            "Saved for this browser. Reopen Desktop in App2. App2 permissions and the 15-minute session limit still apply."
+        );
     } else {
         println!(
             "Access granted. Choose an action in your browser and approve any screen sharing prompt."

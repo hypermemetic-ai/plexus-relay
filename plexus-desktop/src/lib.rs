@@ -354,6 +354,7 @@ pub enum AccessError {
     UnknownDevice,
     InvalidMode,
     WatchOnly,
+    Storage,
 }
 
 impl Policy {
@@ -445,11 +446,35 @@ impl Policy {
         mode: String,
         permission: impl FnOnce() -> Option<bool>,
     ) -> Result<String, AccessError> {
-        if !matches!(
-            mode.as_str(),
-            "status" | "view" | "control" | "admin" | "off"
-        ) {
-            let writable = permission().ok_or(AccessError::UnknownDevice)?;
+        if mode.starts_with("remember-") {
+            return Err(AccessError::InvalidMode);
+        }
+        self.access_checked(principal, mode, || {
+            permission().ok_or(AccessError::UnknownDevice)
+        })
+    }
+
+    /// Serialize the machine owner's persistent choice and the live grant.
+    /// The callback validates the named device and commits the change under
+    /// the grant lock. A failed write cannot grant new access. Downgrading
+    /// wakes the previous video stream without tearing down chat.
+    pub fn access_checked(
+        &self,
+        principal: String,
+        mode: String,
+        permission: impl FnOnce() -> Result<bool, AccessError>,
+    ) -> Result<String, AccessError> {
+        let remember = matches!(mode.as_str(), "remember-view" | "remember-control");
+        if remember && !self.delegated {
+            return Err(AccessError::InvalidMode);
+        }
+        if !remember
+            && !matches!(
+                mode.as_str(),
+                "status" | "view" | "control" | "admin" | "off"
+            )
+        {
+            let writable = permission()?;
             if mode == "input" && !writable {
                 return Err(AccessError::WatchOnly);
             }
@@ -458,10 +483,18 @@ impl Policy {
         let grants = &self.grant;
         let mut result = Err(AccessError::UnknownDevice);
         grants.send_if_modified(|current| {
-            let Some(can_write) = permission() else {
-                return false;
+            let can_write = match permission() {
+                Ok(value) => value,
+                Err(error) => {
+                    result = Err(error);
+                    if mode == "off" && current.as_ref().is_some_and(|g| g.principal == principal) {
+                        *current = None;
+                        return true;
+                    }
+                    return false;
+                }
             };
-            if matches!(mode.as_str(), "admin" | "control") && !can_write {
+            if matches!(mode.as_str(), "admin" | "control" | "remember-control") && !can_write {
                 result = Err(AccessError::WatchOnly);
                 return false;
             }
@@ -484,16 +517,21 @@ impl Policy {
                     *current = None;
                     true
                 }
-                "view" | "control" | "admin" => {
+                "view" | "control" | "admin" | "remember-view" | "remember-control" => {
+                    let control = !matches!(mode.as_str(), "view" | "remember-view");
+                    if remember && mine.is_some_and(|g| g.until.is_none() && g.control == control) {
+                        result = Ok(if control { "control" } else { "view" }.into());
+                        return false;
+                    }
                     *current = Some(Grant {
                         shares: Default::default(),
                         principal,
-                        control: mode != "view",
-                        until: (mode != "admin").then(|| {
+                        control,
+                        until: (!remember && mode != "admin").then(|| {
                             tokio::time::Instant::now() + std::time::Duration::from_secs(900)
                         }),
                     });
-                    result = Ok(mode);
+                    result = Ok(mode.strip_prefix("remember-").unwrap_or(&mode).to_string());
                     true
                 }
                 _ => {
@@ -830,12 +868,23 @@ pub mod desktop {
         /// Surrender only the calling device's own access.
         pub fn revoke(&self) -> Result<(), DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            let saved = ctx
-                .policy
-                .on_withdraw
-                .as_ref()
-                .is_none_or(|persist| persist());
-            ctx.policy.revoke(&ctx.principal, false);
+            let mut saved = true;
+            let _ = ctx.policy.hub.set(&ctx.principal, "off");
+            ctx.policy.grant.send_if_modified(|current| {
+                saved = ctx
+                    .policy
+                    .on_withdraw
+                    .as_ref()
+                    .is_none_or(|persist| persist());
+                if current
+                    .as_ref()
+                    .is_some_and(|g| g.principal == ctx.principal)
+                {
+                    *current = None;
+                    return true;
+                }
+                false
+            });
             if !saved {
                 return Err(DesktopError::Unavailable);
             }
@@ -974,6 +1023,35 @@ mod tests {
         assert_eq!(ada.access().unwrap().permission, "off");
         assert_eq!(bea.access().unwrap().permission, "control");
         assert_eq!(connect(&host, "ada").access().unwrap().permission, "off");
+    }
+
+    #[tokio::test]
+    async fn changing_the_limit_interrupts_only_this_video_and_preserves_a_live_chat() {
+        let host = Policy::default();
+        let first = host.for_browser("one".into(), Some(false), || true);
+        let second = host.for_browser("two".into(), Some(true), || true);
+        let mut changes = first.grant.subscribe();
+        let other = second.grant.subscribe();
+        let (_tx, closed) = watch::channel(());
+        let browser =
+            desktop::Desktop::new(Some(first.session("one".into(), closed, || Some(true))));
+        let change = |mode: &str| first.access_checked("one".into(), mode.into(), || Ok(true));
+        assert_eq!(change("remember-control").unwrap(), "control");
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        assert_eq!(browser.access().unwrap().permission, "control");
+        assert_eq!(change("remember-control").unwrap(), "control");
+        assert!(!changes.has_changed().unwrap());
+        assert_eq!(change("remember-view").unwrap(), "view");
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(browser.access().unwrap().permission, "view");
+        browser.revoke().unwrap();
+        assert_eq!(browser.access().unwrap().permission, "off");
+        assert!(!other.has_changed().unwrap());
+        assert!(matches!(
+            host.access_checked("one".into(), "remember-control".into(), || Ok(true)),
+            Err(AccessError::InvalidMode)
+        ));
     }
 
     #[tokio::test]

@@ -66,6 +66,18 @@ pub(crate) fn schema(db: &Connection) -> rusqlite::Result<()> {
             principal TEXT PRIMARY KEY, name TEXT NOT NULL, credential_id BLOB UNIQUE NOT NULL,
             credential BLOB NOT NULL
         );
+        -- A local owner can replace the paired default for one named admission.
+        -- An explicit withdrawal or temporary grant always supersedes this choice.
+        CREATE TABLE IF NOT EXISTS desktop_choices (
+            principal TEXT PRIMARY KEY, credential_id BLOB NOT NULL,
+            control INTEGER NOT NULL CHECK(control IN(0,1))
+        );
+        CREATE TRIGGER IF NOT EXISTS withdraw_desktop AFTER INSERT ON manual_desktop BEGIN
+            DELETE FROM desktop_choices WHERE principal=NEW.principal;
+        END;
+        CREATE TRIGGER IF NOT EXISTS forget_desktop AFTER DELETE ON devices BEGIN
+            DELETE FROM desktop_choices WHERE principal=OLD.principal;
+        END;
         CREATE TABLE IF NOT EXISTS hardware_only (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
         CREATE TABLE IF NOT EXISTS local_approval_only (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
         CREATE TABLE IF NOT EXISTS join_approval (
