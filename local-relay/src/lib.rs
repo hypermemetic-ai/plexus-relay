@@ -420,6 +420,7 @@ pub(crate) fn serve_device(
         device_access::writable(&viewer.group, &viewer.principal)
     });
     let writer = device.clone();
+    let terminal = terminal.clone();
     let server = echo_activation::session_server(
         terminal.with_write_access(move || writer.can_write()),
         Some(context),
@@ -459,6 +460,7 @@ pub(crate) fn serve_device(
             let mut server = server;
             computer::gate(
                 Arc::get_mut(&mut server).ok_or_else(|| io::Error::other("shared server"))?,
+                &terminal,
                 effective,
                 "paired".into(),
                 session,

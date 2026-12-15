@@ -168,6 +168,12 @@ Before starting the daemon, put `locus.json` in its destination data directory. 
 }
 ```
 
+The private `computer.access` response includes `choices.folders` and
+`choices.agents` only for a paired or terminal session authorized for both
+`terminal.read` and `terminal.write`. Each agent entry maps a program name
+to its structured kind. Arguments and environment stay on the computer.
+Desktop, inbox and read-only sessions omit these launch choices.
+
 A missing list allows no starts. The daemon reads the list at startup. Folder matching is exact after resolving symlinks and `..`. A program's array contains its executable and any fixed arguments. The caller selects only the program name and working directory. The child gets the configured environment and a default `SHELL=/bin/sh`.
 
 With the daemon running, the owner can start the listed program from its project directory.

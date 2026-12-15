@@ -273,6 +273,7 @@ export async function openLocal(
     monitor = setTimeout(checkConnection, 2000);
     return {
       canWrite: !!access && typeof access === "object" && "canWrite" in access && access.canWrite === true,
+      choices: access && typeof access === "object" && "choices" in access ? access.choices : undefined,
       echo: new EchoClient(connection),
       signaling: connection,
       signal: abort.signal,
