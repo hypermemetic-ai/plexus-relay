@@ -66,7 +66,17 @@ A watch-only browser and earlier unnamed first enrollments are limited
 to view. Explicit local withdrawals survive restart. The raw CLI defaults
 to off. New App2 installations default to view.
 
-On the node, run `relay desktop`. If several nodes are running, select one with `relay desktop --destination NAME`. Match the device code and choose a permission. The local machine key authenticates this operation over the loopback listener.
+To remember one exception, run `locus devices --destination NAME` and
+match the full public key to the browser. As the local owner use
+`locus desktop KEY --destination NAME --mode remember-control` for that
+key, or `remember-view` to keep it view-only. This changes the default for
+one named pairing with the same passkey on this computer. Turning paired
+desktop off disables remembered grants. A temporary grant, `off`, withdrawal
+from the browser or device removal clears the saved choice. A current
+signed grant is still required. Each video session ends within 15 minutes.
+This does not change chat, group connections or agent permissions.
+
+On the node, run `relay desktop`. If several nodes are running, select one with `relay desktop --destination NAME`. Match the device code and choose a permission. For a named, paired browser, choose **Remember view and control** to keep that choice across restarts. The local machine key authenticates this operation over the loopback listener.
 
 - View or control grants last 15 minutes. The optional desktop admin role permits new 15-minute sessions until revoked or the node restarts.
 - Revoke with the same command. Device removal also revokes access. A watch-only device cannot receive control or desktop admin.

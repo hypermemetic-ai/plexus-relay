@@ -112,21 +112,32 @@ pub mod devices {
                 .map_err(desktop_error)
         }
 
-        /// Locally override this browser. A manual decision disables automatic access after restart.
+        /// The machine owner can remember a limit for one named, paired browser.
+        /// Temporary grants and explicit withdrawals disable automatic access on restart.
         pub fn desktop(&self, device: String, mode: String) -> Result<String, DeviceError> {
             let principal = self.principal(&device)?;
             let policy = self.group.screen(&principal);
-            if matches!(mode.as_str(), "off" | "view" | "control" | "admin")
-                && !self.group.manual_desktop(&principal)
-            {
-                if mode == "off" {
-                    policy.revoke(&principal, false);
-                }
-                return Err(DeviceError::Storage);
-            }
+            use plexus_desktop::AccessError;
             policy
-                .access(principal.clone(), mode, || {
-                    writable(&self.group, &principal)
+                .access_checked(principal.clone(), mode.clone(), || match mode.as_str() {
+                    "remember-control" | "remember-view" => {
+                        if self.group.paired_desktop.get().is_none() || principal != device {
+                            return Err(AccessError::InvalidMode);
+                        }
+                        self.remember(&principal, mode == "remember-control")
+                    }
+                    "off" | "view" | "control" | "admin" => {
+                        let can_write =
+                            writable(&self.group, &principal).ok_or(AccessError::UnknownDevice)?;
+                        if !can_write && matches!(mode.as_str(), "control" | "admin") {
+                            return Err(AccessError::WatchOnly);
+                        }
+                        if !self.group.manual_desktop(&principal) {
+                            return Err(AccessError::Storage);
+                        }
+                        Ok(can_write)
+                    }
+                    _ => writable(&self.group, &principal).ok_or(AccessError::UnknownDevice),
                 })
                 .map_err(desktop_error)
         }
@@ -199,6 +210,38 @@ pub mod devices {
     }
 
     impl Devices {
+        // Recheck the exact credential and local access before modifying either
+        // table. A failed, unknown or watch-only request keeps the old decision.
+        fn remember(
+            &self,
+            principal: &str,
+            control: bool,
+        ) -> Result<bool, plexus_desktop::AccessError> {
+            use plexus_desktop::AccessError;
+            self.group.read(|db| {
+                let tx = db.unchecked_transaction()?;
+                let writable = tx
+                    .query_row(
+                        "SELECT NOT d.watch_only FROM devices d JOIN device_passkeys USING(principal)
+                         WHERE principal=?1", [principal], |r| r.get::<_, bool>(0)
+                    ).optional()?;
+                let Some(writable) = writable else {return Ok(Err(AccessError::UnknownDevice))};
+                if control && !writable {
+                    return Ok(Err(AccessError::WatchOnly));
+                }
+                tx.execute("DELETE FROM manual_desktop WHERE principal=?1", [principal])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO desktop_choices
+                     SELECT principal, credential_id, ?2 FROM device_passkeys WHERE principal=?1",
+                    params![principal,control],
+                )?;
+                tx.execute("INSERT INTO device_events(principal,action,outcome)
+                            VALUES(?1,'desktop',?2)", [principal, if control {"control"} else {"view"}])?;
+                tx.commit()?;
+                Ok(Ok(writable))
+            }).ok_or(AccessError::UnknownDevice)?.map_err(|_|AccessError::Storage)?
+        }
+
         /// A device as `relay devices` names it, or as an earlier build did
         /// (`mls:<base64url identity>`), as the key it is kept under.
         fn principal(&self, device: &str) -> Result<String, DeviceError> {
@@ -396,6 +439,153 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remembered_desktop_belongs_to_one_named_admission_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pair = Paired::new(dir.path(), "work", "machine", 1);
+        let id = plexus_mls::principal(&pair.device.signature_key());
+        let second = format!("key:{}", "ab".repeat(32));
+        let restart = |enabled| {
+            let group = held(dir.path());
+            if enabled {
+                group.paired_desktop.set(false).unwrap();
+            }
+            (group.clone(), devices::Devices::new(group))
+        };
+        let change = |owner: &devices::Devices, mode: &str| owner.desktop(id.clone(), mode.into());
+        {
+            let (group, owner) = restart(true);
+            assert!(matches!(
+                change(&owner, "remember-control"),
+                Err(DeviceError::UnknownDevice)
+            ));
+            group.read(|db| {
+                db.execute("INSERT INTO devices VALUES(?1, X'0a',0)",[&second])?;
+                db.execute("INSERT INTO device_passkeys VALUES(?1,'first',X'01',X'02'),(?2,'second',X'02',X'03')",params![id, second])
+            }).unwrap().unwrap();
+            // An owner must name the exact key, never a mutable label.
+            assert!(matches!(
+                owner.desktop("first".into(), "remember-control".into()),
+                Err(DeviceError::InvalidMode)
+            ));
+            assert_eq!(change(&owner, "off").unwrap(), "off");
+            assert_eq!(change(&owner, "remember-control").unwrap(), "control");
+            assert_eq!(change(&owner, "status").unwrap(), "control");
+            assert_eq!(
+                owner.desktop(second.clone(), "status".into()).unwrap(),
+                "view"
+            );
+        }
+        {
+            let (_, owner) = restart(false);
+            assert_eq!(change(&owner, "status").unwrap(), "off");
+            assert!(matches!(
+                change(&owner, "remember-control"),
+                Err(DeviceError::InvalidMode)
+            ));
+        }
+        {
+            let (group, owner) = restart(true);
+            assert_eq!(change(&owner, "status").unwrap(), "control");
+            assert_eq!(
+                owner.desktop(second.clone(), "status".into()).unwrap(),
+                "view"
+            );
+            owner.watch_only(id.clone(), true).unwrap();
+            assert_eq!(change(&owner, "status").unwrap(), "view");
+            assert!(matches!(
+                change(&owner, "remember-control"),
+                Err(DeviceError::WatchOnly)
+            ));
+            assert_eq!(change(&owner, "remember-view").unwrap(), "view");
+            owner.watch_only(id.clone(), false).unwrap();
+            assert_eq!(change(&owner, "status").unwrap(), "view");
+            assert_eq!(change(&owner, "remember-control").unwrap(), "control");
+            // Rotate the credential without changing the principal.
+            group
+                .read(|db| {
+                    db.execute(
+                        "UPDATE device_passkeys SET credential_id=X'03' WHERE principal=?1",
+                        [&id],
+                    )
+                })
+                .unwrap()
+                .unwrap();
+        }
+        {
+            let (_, owner) = restart(true);
+            assert_eq!(change(&owner, "status").unwrap(), "off");
+            assert_eq!(change(&owner, "remember-control").unwrap(), "control");
+            assert_eq!(change(&owner, "off").unwrap(), "off");
+        }
+        {
+            let (group, owner) = restart(true);
+            assert_eq!(change(&owner, "status").unwrap(), "off");
+            assert_eq!(change(&owner, "remember-control").unwrap(), "control");
+            assert_eq!(change(&owner, "view").unwrap(), "view");
+            assert_eq!(group.paired_limit(&id, true), None);
+            // The temporary grant superseded any persistent choice.
+            assert_eq!(
+                group
+                    .read(
+                        |db| db.query_row("SELECT count(*) FROM desktop_choices", [], |r| r
+                            .get::<_, i64>(0))
+                    )
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+        {
+            let (group, owner) = restart(true);
+            assert_eq!(change(&owner, "status").unwrap(), "off");
+            assert_eq!(change(&owner, "remember-control").unwrap(), "control");
+            owner.remove(id.clone()).await.unwrap();
+            assert!(matches!(
+                change(&owner, "remember-control"),
+                Err(DeviceError::UnknownDevice)
+            ));
+            assert_eq!(
+                group
+                    .read(
+                        |db| db.query_row("SELECT count(*) FROM desktop_choices", [], |r| r
+                            .get::<_, i64>(0))
+                    )
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            assert_eq!(owner.desktop(second, "status".into()).unwrap(), "view");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_persistence_cannot_upgrade_a_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let pair = Paired::new(dir.path(), "work", "machine", 1);
+        let id = plexus_mls::principal(&pair.device.signature_key());
+        let group = held(dir.path());
+        group.paired_desktop.set(false).unwrap();
+        let owner = devices::Devices::new(group.clone());
+        group
+            .read(|db| {
+                db.execute(
+                    "INSERT INTO device_passkeys VALUES(?1,'local',X'01',X'02')",
+                    [&id],
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(owner.desktop(id.clone(), "off".into()).unwrap(), "off");
+        group.read(|db|db.execute_batch("CREATE TRIGGER refuse_choice BEFORE INSERT ON desktop_choices BEGIN SELECT RAISE(ABORT,'refused choice'); END;")).unwrap().unwrap();
+        assert!(matches!(
+            owner.desktop(id.clone(), "remember-control".into()),
+            Err(DeviceError::Storage)
+        ));
+        assert_eq!(owner.desktop(id.clone(), "status".into()).unwrap(), "off");
+        assert_eq!(group.paired_limit(&id, true), None);
+    }
+
     #[tokio::test]
     async fn an_original_pairing_needs_its_credential_and_is_view_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -565,6 +755,7 @@ fn desktop_error(error: plexus_desktop::AccessError) -> devices::DeviceError {
     use plexus_desktop::AccessError;
     match error {
         AccessError::UnknownDevice => DeviceError::UnknownDevice,
+        AccessError::Storage => DeviceError::Storage,
         AccessError::WatchOnly => DeviceError::WatchOnly,
         AccessError::InvalidMode => DeviceError::InvalidMode,
     }
