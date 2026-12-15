@@ -78,6 +78,14 @@ Run `node --test check/desktop.test.mjs` after building the browser and the chec
 
 ## Call the machine from the paired page
 
+A computer session requires a server configured with `Door::with_computers`.
+The gate runs on the authenticated host connection and signs a short-lived
+`plexus_permissions::computer::Delegation` over the exact host, browser,
+owner, group, admission, operations and fresh challenge. A relay-only server
+can handle legacy group messages but cannot authorize protected services.
+Only the check-service fixture grants diagnostic Echo. App2 does not grant
+it. This example runs against the fixture.
+
 After pairing, open a local session on the device. The browser build generates `EchoClient` from the local server's IR. The session checks the server's Plexus hello against that interface hash.
 
 ```ts
@@ -96,6 +104,29 @@ try {
 
 One reader owns this device's durable MLS outbox cursor at a time. A local session consumes both control and RPC entries. The original `send`, `follow` and `history` API remains available for the prototype's offline text exchange. Each valid legacy text reply encountered by the session is saved in history.
 
+### Private computer sessions
+
+A gated door requires `computer.version` 2. The group host signs the same
+version in its challenge. Keep browser, relay and Locus builds matched.
+Upgrade the executable when idle and keep the existing private directory,
+keys and database. A direct owner restarts with `locus resume`. Registered
+group computers restart with the original `locus group` command.
+
+After the outer channel opens, both sides authenticate the other sender
+against the paired roster. They establish fresh, independent two-party MLS
+groups for input and output before exchanging application frames. Another
+member can see routing metadata and encrypted records. The directory sees
+the authenticated browser key on renewal. It cannot read the application
+frames through that API. Standalone `device.send` / `device.follow` remain
+shared-group text and are outside the private computer protocol.
+
+The machine intersects signed authority with its own device restrictions.
+`computer.access` reports whether this channel may send input. Plexus checks
+each received operation too. A local change to watch-only, permission
+withdrawal or failed renewal ends dependent work. Reconnect for a new grant.
+The paired host samples remote permissions every 850 ms between requests
+with a three-second request timeout. Revocation cannot undo completed effects.
+
 ### Frames, receipts and session lifetime
 
 The public service carries its existing opaque bytes. Each channel record is one MLS private application message. Its plaintext starts with the four bytes `ff 50 58 01`, followed by the one-byte operation below. Sizes in the table are bytes. The prefix starts with invalid UTF-8 to keep it distinct from the text API.
@@ -104,7 +135,7 @@ The public service carries its existing opaque bytes. Each channel record is one
 | --- | --- | --- |
 | 1 | browser nonce (16), MLS signing key (32), device identity (1–255) | Request a channel. |
 | 2 | same nonce (16), fresh machine session ID (16) | Accept this request. |
-| 3 | session ID (16), final flag (0 or 1), payload | Carry a fragment of one Plexus frame. |
+| 3 | session ID (16), final flag (0 or 1), payload | Carry a fragment of an opening or private MLS record. |
 | 4 | session ID (16) | The machine has ended this session. |
 | 5 | session ID (16) | The page requests closure. |
 | 6 | session ID (16), consumed offset (8, big-endian) | Acknowledge one data entry in the opposite log. |
@@ -294,22 +325,26 @@ The policy is a nonempty JSON array. Each row contains the independently verifie
 
 Once required, losing the policy prevents the host from reopening the group. Back up the policy and certificates. Restore them to regain access. The attested credential authorizes enrollment. The browser still stores the separate MLS signing key under its device wrapping keys.
 
-### Group text channel
+### Group access and the text inbox
 
 Use the same host seed that signed the Axon registration. The origin is the
 trusted group policy service. It authenticates users and supplies the group
 ceiling and individual grants. Only use HTTP for loopback testing.
 
 ```sh
-locus group --origin "$ORIGIN" --group "$GROUP" --key-file host.key --mode chat
+locus group --origin "$ORIGIN" --group "$GROUP" --key-file host.key --server-key "$PIN" --data . --mode chat
 ```
 
 Use mode connect for a computer that may be reached but cannot chat.
 Run under a supervisor for reconnection. Each new connection needs fresh
 openings. Stopping this process immediately withdraws the local grant.
-A policy refresh clears all live sessions on this host. Each expires in five
-minutes. This is independent of personal pairing and exposes no desktop or
-terminal. The inbox is a local text endpoint. Its JSON lines on stdout carry
+Each session expires in five minutes. A policy edit retires the sessions
+whose grants changed, even after a fast regrant. Unrelated sessions survive.
+A supplied `--server-key` is required for service modes. Use
+`--mode terminal.read,terminal.write` and configure `locus.json` to let
+authorized browsers start agents. For desktop choose `desktop.view` and add
+`desktop.control` only if required. Each service also needs matching grants.
+The `chat` mode alone exposes a local text endpoint. Its JSON lines on stdout carry
 id, user and text. Reply on stdin with the same id and a text field (up to
 4096 UTF-8 bytes). Treat those lines as untrusted text. Never pipe them to a
 shell or an agent with ambient permissions.

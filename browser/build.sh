@@ -28,6 +28,6 @@ cp "$host/engine/js/host.js" dist/
 cargo build --locked --release --target wasm32-unknown-unknown --manifest-path private/Cargo.toml
 "$bindgen" --target web --out-dir build/pkg "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/locus_private.wasm"
 cp build/pkg/* dist/pkg/
-cp relay.ts channel.ts terminals.ts pairing.ts storage.ts host.d.ts build/
+cp relay.ts paired.ts channel.ts terminals.ts pairing.ts storage.ts host.d.ts build/
 "${TSC:-./node_modules/.bin/tsc}" -p tsconfig.json
 bash desktop-build.sh

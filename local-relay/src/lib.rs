@@ -90,9 +90,22 @@ pub struct Locus {
 pub(crate) struct Group {
     state: Mutex<Option<(Machine, Connection)>>,
     desktop: plexus_desktop::Policy,
+    local_grants: Mutex<plexus_permissions::Leases<String>>,
 }
 
 impl Group {
+    fn local_lease(&self, key: &str) -> plexus::PeerLease {
+        let mut grants = self.local_grants.lock().unwrap_or_else(|e| e.into_inner());
+        grants.retain(|_| true);
+        grants.subscribe(key.to_owned())
+    }
+    fn retire(&self, key: &str) {
+        self.local_grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
     fn machine(&self) -> Option<Machine> {
         self.lock().as_ref().map(|(machine, _)| machine.clone())
     }
@@ -299,7 +312,9 @@ impl Locus {
                 &mut inbox,
                 SimpleInbox::NAMESPACE,
             );
-            inbox.method("computer.version", |_| async { plexus::raw(&1) });
+            inbox.method("computer.version", |_| async {
+                plexus::raw(&simple_relay::door::COMPUTER_VERSION)
+            });
             peer::connect(
                 channel,
                 Side::Dial,
@@ -422,27 +437,56 @@ pub(crate) fn serve_device(
             #[cfg(not(test))]
             return Err(io::Error::other("missing policy issuer"));
         };
+        // Subscribe before sampling either side. A local withdrawal during
+        // negotiation cannot be lost to a quick restoration between renewals.
+        let local_grant = group.local_lease(&principal);
         let permit = remote.check(&principal).await?;
-        let mut server = server;
-        computer::gate(
-            Arc::get_mut(&mut server).ok_or_else(|| io::Error::other("shared server"))?,
-            permit.clone(),
-        );
+        let local = device_access::writable(&group, &principal)
+            .ok_or_else(|| io::Error::other("no local admission"))?;
+        let mut effective = permit.clone();
+        if !local {
+            effective.operations.remove("terminal.write");
+            effective.operations.remove("desktop.control");
+        }
+        let (end, closed) = tokio::sync::oneshot::channel::<()>();
+        let lease = local_grant.clone().and_until(async move {
+            let _ = closed.await;
+        });
+        let run = async {
+            let (wire, session, pump) =
+                plexus_mls::paired::accept(link.channel, &principal, &permit.host, &permit.group)
+                    .await?;
+            let mut server = server;
+            computer::gate(
+                Arc::get_mut(&mut server).ok_or_else(|| io::Error::other("shared server"))?,
+                effective,
+                "paired".into(),
+                session,
+                lease,
+            );
+            tokio::select! {
+                r=pump=>r,
+                r=server.serve_as(wire, Caller::new(principal.clone()))=>r,
+            }
+        };
         let renew = async {
             loop {
                 sleep(Duration::from_millis(850)).await;
-                if device_access::writable(&group, &principal).is_none()
+                if device_access::writable(&group, &principal) != Some(local)
                     || remote.check(&principal).await? != permit
                 {
                     return Err(io::Error::other("computer permissions changed"));
                 }
             }
         };
-        tokio::select! {
+        let result = tokio::select! {
             biased;
+            _=local_grant.revoked()=>Err(io::Error::other("local permissions changed")),
             r=renew=>r,
-            r=server.serve_as(link.channel, Caller::new(principal.clone()))=>r,
-        }
+            r=run=>r,
+        };
+        drop(end);
+        result
     })
 }
 

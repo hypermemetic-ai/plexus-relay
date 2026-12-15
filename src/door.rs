@@ -7,6 +7,10 @@ use std::time::Duration;
 #[cfg(feature = "server")]
 pub use self::listener::Door;
 
+/// Version 2 requires two-party MLS and admission-scoped live permissions.
+/// This number is also covered by the group host's signed challenge.
+pub const COMPUTER_VERSION: u8 = 2;
+
 pub const IDLE_PROBE: Duration = Duration::from_secs(1);
 pub const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(feature = "server")]
@@ -213,7 +217,7 @@ mod listener {
                     result=conn.call("computer.version",())=>result.map_err(io::Error::other)?,
                     _=&mut driver=>return Err(io::Error::other("host disconnected before version")),
                 };
-                if version.get() != "1" {
+                if version.get() != super::COMPUTER_VERSION.to_string() {
                     return Err(io::Error::other("update Locus to use computer permissions"));
                 }
             }

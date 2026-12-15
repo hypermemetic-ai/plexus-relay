@@ -2,7 +2,7 @@
 //! session. The connection ends if a renewal is missed or policy changes.
 use plexus::{Connection, Server};
 use plexus_permissions::computer::{Delegation, Permit};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{io, time::Duration};
 
 pub(crate) struct Remote {
@@ -29,54 +29,24 @@ impl Remote {
     }
 }
 
-pub fn gate(server: &mut Server, permit: Permit) {
-    server.monitor_calls(move |caller, name, raw| {
-        let deny = || plexus::fail("forbidden", "computer permission denied", ());
-        if caller.is_none_or(|c| c.principal() != permit.browser || c.forwarded()) {
-            return Err(deny());
+pub fn gate(
+    server: &mut Server,
+    permit: Permit,
+    workload: String,
+    session: String,
+    lease: plexus::PeerLease,
+) {
+    // Return only this browser's effective modes, inside its private channel.
+    let can_write =
+        permit.operations.contains("terminal.read") && permit.operations.contains("terminal.write");
+    server.method("computer.access", move |_| async move {
+        plexus::raw(&json!({"canWrite":can_write}))
+    });
+    server.authorize_calls(move |call| {
+        if !lease.live() || !permit.admits(call, &workload, &session) {
+            return Err(plexus::fail("forbidden", "computer permission denied", ()));
         }
-        let Some((root, method)) = name.split_once('.') else {
-            return Err(deny());
-        };
-        if matches!(method, "_hash" | "_ir") || root == "echo" {
-            return Ok(None);
-        }
-        let has = |s: &str| permit.operations.contains(s);
-        let allowed = match root {
-            "locus" => match method {
-                "sessions" | "watch" | "screen" | "events" => has("terminal.read"),
-                "start" | "type" | "write" | "attach" | "resize" | "stop" => {
-                    has("terminal.read") && has("terminal.write")
-                }
-                _ => false,
-            },
-            "desktop" => match method {
-                "access" | "permissions" | "revoke" => true,
-                "open" => {
-                    has("desktop.view")
-                        && match raw
-                            .and_then(|r| serde_json::from_str::<Value>(r.get()).ok())
-                            .and_then(|v| v["mode"].as_str().map(String::from))
-                            .as_deref()
-                        {
-                            Some("view") => true,
-                            Some("control") => has("desktop.control"),
-                            _ => false,
-                        }
-                }
-                "observe" | "snapshot" | "changes" | "recall" | "region" | "wait-for-change"
-                | "inspect" | "windows" => has("desktop.view"),
-                "focus" | "activate" | "pointer" | "click" | "scroll" | "keyboard" | "hotkey"
-                | "type" | "supervise" => has("desktop.view") && has("desktop.control"),
-                _ => false,
-            },
-            "turn" | "transfer" | "rtc" => has("desktop.view"),
-            _ => false,
-        };
-        if !allowed {
-            return Err(deny());
-        }
-        Ok(None)
+        Ok(lease.clone())
     });
 }
 
@@ -84,6 +54,9 @@ pub fn gate(server: &mut Server, permit: Permit) {
 /// operations are already intersected with the locally selected mode.
 pub fn server(
     permit: Permit,
+    workload: String,
+    session: String,
+    lease: plexus::PeerLease,
     terminal: agent_terminal::AgentTerminal,
     desktop: plexus_desktop::Policy,
     closed: tokio::sync::watch::Receiver<()>,
@@ -100,6 +73,6 @@ pub fn server(
         None
     };
     crate::echo_activation::session_server(terminal.with_write_access(move || write), ctx, |s| {
-        gate(s, permit)
+        gate(s, permit, workload, session, lease)
     })
 }

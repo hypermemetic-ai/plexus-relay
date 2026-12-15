@@ -58,17 +58,26 @@ pub mod devices {
         /// Change the permission checked when a device starts or controls a terminal.
         pub fn watch_only(&self, device: String, enabled: bool) -> Result<(), DeviceError> {
             let principal = self.principal(&device)?;
-            let count = self
+            let found = self
                 .group
                 .read(|db| {
-                    db.execute(
-                        "UPDATE devices SET watch_only=?1 WHERE principal=?2",
+                    let changed = db.execute(
+                        "UPDATE devices SET watch_only=?1 WHERE principal=?2 AND watch_only<>?1",
                         params![enabled, principal],
+                    )?;
+                    if changed != 0 {
+                        self.group.retire(&principal);
+                        return Ok(true);
+                    }
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM devices WHERE principal=?1)",
+                        [&principal],
+                        |r| r.get::<_, bool>(0),
                     )
                 })
                 .ok_or(DeviceError::UnknownDevice)?
                 .map_err(failed)?;
-            if count == 0 {
+            if !found {
                 return Err(DeviceError::UnknownDevice);
             }
             if enabled {
@@ -145,6 +154,7 @@ pub mod devices {
             });
             match removed {
                 Ok(true) => {
+                    self.group.retire(&principal);
                     self.group.desktop.revoke(&principal, false);
                     Ok(())
                 }
@@ -325,7 +335,10 @@ mod tests {
         assert_eq!(desktop("control").unwrap(), "control");
         assert_eq!(desktop("admin").unwrap(), "admin");
         assert_eq!(desktop("status").unwrap(), "admin");
+        let before = group.local_lease(&id);
+        let independent = group.local_lease("other");
         owner.watch_only(id.clone(), true).unwrap();
+        let read_only = group.local_lease(&id);
         assert!(matches!(desktop("admin"), Err(DeviceError::WatchOnly)));
         assert_eq!(desktop("status").unwrap(), "off");
         assert!(matches!(desktop("control"), Err(DeviceError::WatchOnly)));
@@ -333,10 +346,14 @@ mod tests {
         assert_eq!(writable(&group, &id), Some(false));
         owner.watch_only(id.clone(), false).unwrap();
         assert_eq!(writable(&group, &id), Some(true));
+        assert!(!before.live() && !read_only.live());
+        assert!(independent.live());
+        let fresh = group.local_lease(&id);
         // Its earlier name still finds it.
         owner
             .watch_only(format!("mls:{}", B64.encode(identity)), false)
             .unwrap();
+        assert!(fresh.live(), "no-op edit keeps the fresh lease");
         let machine = group.machine().unwrap();
         let (attached, posted) = inbox(&machine);
         let handshake = wire::open(&[9; 16], &pair.device.signature_key(), identity);
@@ -350,6 +367,8 @@ mod tests {
         ));
         let queued = pair.seal(&handshake);
         owner.remove(id.clone()).await.unwrap();
+        assert!(!fresh.live());
+        assert!(independent.live());
         assert_eq!(
             group
                 .desktop

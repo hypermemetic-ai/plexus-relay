@@ -11,8 +11,8 @@ use plexus_mls::{
 };
 use plexus_permissions::{
     Book, Lease,
-    authority::{AuthorityContext, Opening, Scope},
-    computer::{Delegation, Policy, service},
+    authority::{AuthorityContext, Opening, Protection, RoutePolicy, Scope},
+    computer::{Delegation, Permit, Policy, service},
 };
 use serde_json::{Value, json};
 use std::{
@@ -39,8 +39,7 @@ impl Drop for Rpc {
 struct Session {
     workload: String,
     rpc: Option<Rpc>,
-    user: String,
-    browser: String,
+    permit: Permit,
     input: Channel,
     output: Channel,
     queue: VecDeque<String>,
@@ -154,10 +153,12 @@ impl Host {
         })
     }
     fn policy(&mut self, v: &Value) -> Result<Value> {
-        self.sessions.clear();
+        let next: Policy = serde_json::from_value(v.clone())?;
         self.prefix = random()?;
         let mut revisions = vec![];
-        self.policy = serde_json::from_value(v.clone())?;
+        self.sessions
+            .retain(|_, s| s.live() && s.permit.still_valid(&self.policy, &next));
+        self.policy = next;
         for s in &self.scopes {
             let op = s.method.rsplit_once('.').unwrap().0;
             let mut b = self
@@ -167,19 +168,25 @@ impl Host {
                 .unwrap_or_default()
                 .boundary();
             b.enabled &= self.modes.contains(op);
-            let rev = self
-                .book
-                .boundary(s)
-                .map_err(|_| anyhow::anyhow!("read"))?
-                .0;
-            revisions.push(
+            let (rev, prior, protection) =
+                self.book.policy(s).map_err(|_| anyhow::anyhow!("read"))?;
+            let policy = RoutePolicy {
+                ingress: Protection::PrivateWorkload {
+                    host: s.host.clone(),
+                    workload: s.method.clone(),
+                },
+                egress: None,
+            };
+            revisions.push(if prior == b && protection.as_ref() == Some(&policy) {
+                rev
+            } else {
                 self.book
-                    .replace_boundary(s, rev, &b)
-                    .map_err(|_| anyhow::anyhow!("policy update"))?,
-            );
+                    .replace_policy(s, rev, &b, &policy)
+                    .map_err(|_| anyhow::anyhow!("policy update"))?
+            });
         }
         Ok(
-            json!({"prefix":self.prefix,"revisions":&revisions[..2],"terminal.read":&revisions[2..4],"desktop.view":&revisions[4..],"modes":self.modes,"chat":self.chat}),
+            json!({"prefix":self.prefix,"generation":self.policy.generation,"revisions":&revisions[..2],"terminal.read":&revisions[2..4],"desktop.view":&revisions[4..],"modes":self.modes,"chat":self.chat}),
         )
     }
     fn open(&mut self, id: &str, user: &str, browser: &str, v: &Value) -> Result<Value> {
@@ -217,7 +224,7 @@ impl Host {
                     && op.split('.').next() == workload.split('.').next()
             });
             ensure!(permit.operations.contains(workload));
-            Some(permit)
+            permit
         } else {
             bail!("missing issuer")
         };
@@ -259,15 +266,28 @@ impl Host {
         let (input, write) = accept(1, Direction::Write, "write")?;
         let rpc = if base != 0 {
             let (channel, wire) = plexus::pair();
+            let wire = wire.with_private_mls(browser, host, &permit.group, workload, id);
             let (life, closed) = tokio::sync::watch::channel(());
+            let lease = input
+                .lease()
+                .unwrap()
+                .and_until(output.lease().unwrap().revoked())
+                .and_until({
+                    let mut stopping = closed.clone();
+                    async move {
+                        let _ = stopping.changed().await;
+                    }
+                });
             let server = plexus_locus::computer::server(
-                permit.unwrap(),
+                permit.clone(),
+                workload.into(),
+                id.into(),
+                lease.clone(),
                 self.terminal.clone(),
                 self.desktop.clone(),
                 closed,
             );
             let run = server.serve_as(wire, Caller::new(browser));
-            let lease = input.lease().unwrap();
             let task = tokio::spawn(async move {
                 tokio::select! {_=run=>{},_=lease.revoked()=>{}}
             });
@@ -279,19 +299,19 @@ impl Host {
         } else {
             None
         };
+        let write_access = permit.operations.contains("terminal.write");
         self.sessions.insert(
             id.into(),
             Session {
                 workload: workload.into(),
                 rpc,
-                user: user.into(),
-                browser: browser.into(),
+                permit,
                 input,
                 output,
                 queue: VecDeque::new(),
             },
         );
-        Ok(json!({"read":read,"write":write}))
+        Ok(json!({"read":read,"write":write,"canWrite":write_access}))
     }
     async fn request(&mut self, v: &Value) -> Result<Value> {
         let op = field(v, "op")?;
@@ -311,7 +331,7 @@ impl Host {
             .sessions
             .get_mut(id)
             .ok_or_else(|| anyhow::anyhow!("expired"))?;
-        ensure!(s.user == user && s.browser == browser && s.live());
+        ensure!(s.permit.user == user && s.permit.browser == browser && s.live());
         ensure!(s.workload == v["workload"].as_str().unwrap_or("chat"));
         if let Some(rpc) = s.rpc.as_mut() {
             use base64::{Engine, engine::general_purpose::STANDARD};
@@ -431,7 +451,8 @@ pub async fn serve(
     ensure!(challenge.len() == 64 && challenge.bytes().all(|x| x.is_ascii_hexdigit()));
     let host = &h.scopes[0].host;
     let proof = serde_json::to_vec(&(
-        "locus/group-host/v1",
+        "locus/group-host",
+        simple_relay::door::COMPUTER_VERSION,
         url.as_str(),
         challenge.as_str(),
         group,

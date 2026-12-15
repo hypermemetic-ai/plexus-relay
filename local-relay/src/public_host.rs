@@ -357,13 +357,15 @@ pub async fn serve(
     let _terminal = super::terminal_cli::listen(dir, &me, local.owner_server()).await?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("wss://{}", listener.local_addr()?);
+    // Keep the two long-lived runtimes off the caller’s stack. A second
+    // enrollment may run beside an owner that is still waiting for approval.
     tokio::select! {
         result = host.bridge(listener, &owner) => result,
         result = async {
             let Some((group,mode))=share else{return std::future::pending::<Result<()>>().await};
-            super::group_host::serve(origin,group,seed,mode,dir,Some(pin.into()),Some(local.shared_terminal())).await
+            Box::pin(super::group_host::serve(origin,group,seed,mode,dir,Some(pin.into()),Some(local.shared_terminal()))).await
         } => result,
-        () = local.run(&url) => Ok(()),
+        () = Box::pin(local.run(&url)) => Ok(()),
     }
 }
 
