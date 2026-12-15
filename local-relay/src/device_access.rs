@@ -218,8 +218,12 @@ pub mod devices {
             control: bool,
         ) -> Result<bool, plexus_desktop::AccessError> {
             use plexus_desktop::AccessError;
+            use plexus_mls::rusqlite::{Transaction, TransactionBehavior};
             self.group.read(|db| {
-                let tx = db.unchecked_transaction()?;
+                // The MLS writer can commit on another connection. Reserve
+                // the write before reading permissions, so we wait for that
+                // commit and cannot try to promote a stale WAL snapshot.
+                let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
                 let writable = tx
                     .query_row(
                         "SELECT NOT d.watch_only FROM devices d JOIN device_passkeys USING(principal)
@@ -557,6 +561,88 @@ mod tests {
             );
             assert_eq!(owner.desktop(second, "status".into()).unwrap(), "view");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remembered_desktop_waits_for_the_writer_and_checks_the_committed_device() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let pair = Paired::new(dir.path(), "work", "machine", 1);
+        let id = plexus_mls::principal(&pair.device.signature_key());
+        let group = held(dir.path());
+        group.paired_desktop.set(true).unwrap();
+        let owner = devices::Devices::new(group.clone());
+        group
+            .read(|db| {
+                db.execute(
+                    "INSERT INTO device_passkeys VALUES(?1,'local',X'01',X'02')",
+                    [&id],
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let change = |mode: &str| owner.desktop(id.clone(), mode.into());
+        assert_eq!(change("status").unwrap(), "control");
+        // The daemon commits encrypted messages on another WAL connection.
+        // Hold a pending write before the owner tries to change this browser.
+        let during_write = |mode: &str, watch_only: bool| {
+            let writer = crate::store::connect(dir.path()).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            writer
+                .execute(
+                    "UPDATE devices SET watch_only=?1 WHERE principal=?2",
+                    params![watch_only, id],
+                )
+                .unwrap();
+            // Commit only when the owner actually waits for this writer.
+            // A deferred read followed by a write can fail immediately
+            // instead of consulting the busy handler.
+            let (waiting, ready) = std::sync::mpsc::channel();
+            let (committed, done) = std::sync::mpsc::channel();
+            group
+                .lock()
+                .as_mut()
+                .unwrap()
+                .1
+                .busy_handler(Some(move |attempt| {
+                    attempt == 0
+                        && waiting.send(()).is_ok()
+                        && done.recv_timeout(Duration::from_secs(2)).is_ok()
+                }))
+                .unwrap();
+            let commit = std::thread::spawn(move || {
+                if ready.recv_timeout(Duration::from_secs(2)).is_ok() {
+                    writer.execute_batch("COMMIT").unwrap();
+                    committed.send(()).unwrap();
+                }
+            });
+            let result = change(mode);
+            commit.join().unwrap();
+            result
+        };
+        assert_eq!(during_write("remember-view", false).unwrap(), "view");
+        assert_eq!(change("status").unwrap(), "view");
+        assert!(matches!(
+            during_write("remember-control", true),
+            Err(DeviceError::WatchOnly)
+        ));
+        assert_eq!(change("status").unwrap(), "view");
+        let reader = crate::store::connect(dir.path()).unwrap();
+        let saved: (bool, i64) = reader
+            .query_row(
+                "SELECT control, (SELECT count(*) FROM device_events
+                 WHERE principal=?1 AND action='desktop') FROM desktop_choices WHERE principal=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(saved, (false, 1));
+        drop(owner);
+        drop(group);
+        let restored = held(dir.path());
+        restored.paired_desktop.set(true).unwrap();
+        let restored = devices::Devices::new(restored);
+        assert_eq!(restored.desktop(id, "status".into()).unwrap(), "view");
     }
 
     #[tokio::test]
