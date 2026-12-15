@@ -29,18 +29,34 @@ impl Remote {
     }
 }
 
+fn access(
+    permit: &Permit,
+    workload: &str,
+    terminal: &agent_terminal::AgentTerminal,
+) -> serde_json::Value {
+    let write = matches!(workload, "paired" | "terminal.read")
+        && permit.operations.contains("terminal.read")
+        && permit.operations.contains("terminal.write");
+    let mut reply = json!({"canWrite":write});
+    if write {
+        reply["choices"] = json!(terminal.launch_choices());
+    }
+    reply
+}
+
 pub fn gate(
     server: &mut Server,
+    terminal: &agent_terminal::AgentTerminal,
     permit: Permit,
     workload: String,
     session: String,
     lease: plexus::PeerLease,
 ) {
     // Return only this browser's effective modes, inside its private channel.
-    let can_write =
-        permit.operations.contains("terminal.read") && permit.operations.contains("terminal.write");
-    server.method("computer.access", move |_| async move {
-        plexus::raw(&json!({"canWrite":can_write}))
+    let reply = access(&permit, &workload, terminal);
+    server.method("computer.access", move |_| {
+        let value = plexus::raw(&reply);
+        async move { value }
     });
     server.authorize_calls(move |call| {
         if !lease.live() || !permit.admits(call, &workload, &session) {
@@ -73,6 +89,49 @@ pub fn server(
         None
     };
     crate::echo_activation::session_server(terminal.with_write_access(move || write), ctx, |s| {
-        gate(s, permit, workload, session, lease)
+        gate(s, &terminal, permit, workload, session, lease)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_choices_are_visible_only_on_a_writable_terminal_channel() {
+        let terminal = agent_terminal::AgentTerminal::default();
+        let mut permit = Permit {
+            group: "studio".into(),
+            user: "ada".into(),
+            browser: "browser".into(),
+            host: "computer".into(),
+            generation: "current".into(),
+            revision: 0,
+            operations: ["desktop.view".to_owned(), "terminal.read".to_owned()].into(),
+        };
+        for workload in ["paired", "desktop.view", "terminal.read"] {
+            assert_eq!(
+                access(&permit, workload, &terminal),
+                json!({"canWrite":false})
+            );
+        }
+        permit.operations.insert("terminal.write".into());
+        for workload in ["desktop.view", "chat", "other"] {
+            assert_eq!(
+                access(&permit, workload, &terminal),
+                json!({"canWrite":false})
+            );
+        }
+        for workload in ["paired", "terminal.read"] {
+            assert_eq!(
+                access(&permit, workload, &terminal),
+                json!({"canWrite":true, "choices":{"folders":[],"agents":{}}})
+            );
+        }
+        permit.operations.remove("terminal.read");
+        assert_eq!(
+            access(&permit, "paired", &terminal),
+            json!({"canWrite":false})
+        );
+    }
 }
