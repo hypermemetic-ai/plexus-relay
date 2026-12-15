@@ -2,8 +2,9 @@
 //! paired devices. The sealed channel is plexus-mls's `Machine`: this daemon
 //! attaches it to the relay's door, serves each device session it accepts
 //! as that device's key, and keeps pairing and device policy beside its group.
-mod device_access;
 mod agent_desktop;
+pub mod computer;
+mod device_access;
 pub use device_access::devices;
 #[cfg(test)]
 extern crate self as plexus_locus;
@@ -261,6 +262,9 @@ impl Locus {
     }
 
     /// The machine-key listener and sealed sessions share the same PTYs.
+    pub fn shared_terminal(&self) -> agent_terminal::AgentTerminal {
+        self.terminal.clone()
+    }
     pub fn owner_server(&self) -> Arc<Server> {
         let mut server = Server::new();
         devices::serve(
@@ -295,6 +299,7 @@ impl Locus {
                 &mut inbox,
                 SimpleInbox::NAMESPACE,
             );
+            inbox.method("computer.version", |_| async { plexus::raw(&1) });
             peer::connect(
                 channel,
                 Side::Dial,
@@ -314,7 +319,7 @@ impl Locus {
                 ),
             ));
         };
-        let _ = door.set(RelayDoor::client(conn));
+        let _ = door.set(RelayDoor::client(conn.clone()));
         tokio::pin!(driver);
         // Each device session lives no longer than the door session.
         let mut served = JoinSet::new();
@@ -322,7 +327,7 @@ impl Locus {
             tokio::select! {
                 result = &mut driver => return result,
                 result = attachment.closed() => return result,
-                link = machine.accept() => self.serve(link?, &mut served),
+                link = machine.accept() => self.serve(link?, &mut served,conn.clone()),
                 Some(_) = served.join_next(), if !served.is_empty() => {}
             }
         }
@@ -330,8 +335,17 @@ impl Locus {
 
     /// A device's session, served as its key, with agent terminal writes gated on
     /// that device's permission. A member with no device row has no session.
-    fn serve(&self, link: Link, served: &mut JoinSet<io::Result<()>>) {
-        if let Some(session) = serve_device(&self.group, &self.terminal, &self.services, link) {
+    fn serve(&self, link: Link, served: &mut JoinSet<io::Result<()>>, conn: plexus::Connection) {
+        if let Some(session) = serve_device(
+            &self.group,
+            &self.terminal,
+            &self.services,
+            link,
+            Some(computer::Remote {
+                door: conn,
+                identity: self.identity.clone(),
+            }),
+        ) {
             served.spawn(session);
         }
     }
@@ -361,6 +375,7 @@ pub(crate) fn serve_device(
     terminal: &agent_terminal::AgentTerminal,
     services: &[Mount],
     link: Link,
+    remote: Option<computer::Remote>,
 ) -> Option<impl std::future::Future<Output = io::Result<()>> + Send + 'static> {
     let principal = link.principal;
     // Record the decision in the same statement that reads membership.
@@ -401,7 +416,33 @@ pub(crate) fn serve_device(
     );
     Some(async move {
         let _lifetime = lifetime;
-        server.serve_as(link.channel, Caller::new(principal)).await
+        let Some(remote) = remote else {
+            #[cfg(test)]
+            return server.serve_as(link.channel, Caller::new(principal)).await;
+            #[cfg(not(test))]
+            return Err(io::Error::other("missing policy issuer"));
+        };
+        let permit = remote.check(&principal).await?;
+        let mut server = server;
+        computer::gate(
+            Arc::get_mut(&mut server).ok_or_else(|| io::Error::other("shared server"))?,
+            permit.clone(),
+        );
+        let renew = async {
+            loop {
+                sleep(Duration::from_millis(850)).await;
+                if device_access::writable(&group, &principal).is_none()
+                    || remote.check(&principal).await? != permit
+                {
+                    return Err(io::Error::other("computer permissions changed"));
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            r=renew=>r,
+            r=server.serve_as(link.channel, Caller::new(principal.clone()))=>r,
+        }
     })
 }
 

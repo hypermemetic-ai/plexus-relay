@@ -240,6 +240,23 @@ impl RelayStore {
         Arc::ptr_eq(&sessions.get(pin)?.peer, &peer).then_some(invitation)
     }
 
+    pub fn computers(&self, owner: &str) -> Result<Vec<(String, String, i64, bool)>> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| StoreError::NoSuchDestination)?;
+        Ok(self.db()?.query(
+            "SELECT public_key,destination,id FROM admissions WHERE user=? ORDER BY destination",
+            &[owner.into()],
+            |r| {
+                let pin: String = r.get(0)?;
+                let id = r.get(2)?;
+                let online = sessions.get(&pin).is_some_and(|p| p.peer.admission == id);
+                Ok((pin, r.get(1)?, id, online))
+            },
+        )?)
+    }
+
     /// Pins for the listener's next TLS handshake.
     pub fn accepted_keys(&self) -> Result<Vec<String>> {
         Ok(self
@@ -598,7 +615,10 @@ mod tests {
         store.append(id, Direction::Inbox, b"ask").unwrap();
         assert_eq!(store.outbox_tail(id).unwrap(), 3111);
         store.forget("mira", "work").unwrap();
-        assert!(matches!(store.outbox_tail(id), Err(StoreError::NoSuchDestination)));
+        assert!(matches!(
+            store.outbox_tail(id),
+            Err(StoreError::NoSuchDestination)
+        ));
     }
 
     #[test]

@@ -306,7 +306,19 @@ fn enrollment(host: &Host<'_>, dir: &Path, pin: &str, pair: bool) -> Result<Opti
     pairing::issue(dir, host.name, &host.principal, host.origin).map(Some)
 }
 
-pub async fn run(dir: &Path, name: &str, origin: &str, pin: &str, pair: bool) -> Result<()> {
+#[cfg(test)]
+async fn run(dir: &Path, name: &str, origin: &str, pin: &str, pair: bool) -> Result<()> {
+    serve(dir, name, origin, pin, pair, None).await
+}
+
+pub async fn serve(
+    dir: &Path,
+    name: &str,
+    origin: &str,
+    pin: &str,
+    pair: bool,
+    share: Option<(&str, &str)>,
+) -> Result<()> {
     let seed: [u8; 32] = fs::read(dir.join("relay.key"))?
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid relay.key"))?;
@@ -347,6 +359,10 @@ pub async fn run(dir: &Path, name: &str, origin: &str, pin: &str, pair: bool) ->
     let url = format!("wss://{}", listener.local_addr()?);
     tokio::select! {
         result = host.bridge(listener, &owner) => result,
+        result = async {
+            let Some((group,mode))=share else{return std::future::pending::<Result<()>>().await};
+            super::group_host::serve(origin,group,seed,mode,dir,Some(pin.into()),Some(local.shared_terminal())).await
+        } => result,
         () = local.run(&url) => Ok(()),
     }
 }

@@ -5,8 +5,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-mod public_host;
 mod group_host;
+mod public_host;
 mod terminal_cli;
 
 #[cfg(unix)]
@@ -16,9 +16,9 @@ use plexus::tls::Identity;
 use plexus_locus::{Locus, devices::Devices, join, pairing};
 
 const USAGE: &str = "\
-locus group --origin URL --group ID --key-file HOST --mode chat|connect
-locus connect --name NAME [--origin URL --server-key PIN]
-locus resume --name NAME [--origin URL --server-key PIN]
+locus group --origin URL --group ID --key-file HOST --mode connect|chat|terminal.read,terminal.write|desktop.view,desktop.control [--data DIR --server-key PIN]
+locus connect --name NAME [--origin URL --server-key PIN] [--group ID --mode SERVICES]
+locus resume --name NAME [--origin URL --server-key PIN] [--group ID --mode SERVICES]
 locus pair --name NAME [--origin http://localhost:PORT]
 locus --destination NAME --server-key PIN --user PERSON --url wss://HOST:PORT [--confirm]
 locus card [--destination NAME]
@@ -87,9 +87,8 @@ async fn main() -> io::Result<()> {
             let subject = args.next().ok_or_else(usage)?;
             subject.into_string().map_err(|_| usage())?
         }
-        "group" | "" | "connect" | "resume" | "pair" | "audit" | "devices" | "card" | "approve-join" => {
-            String::new()
-        }
+        "group" | "" | "connect" | "resume" | "pair" | "audit" | "devices" | "card"
+        | "approve-join" => String::new(),
         _ => return Err(usage()),
     };
     let mut options = HashMap::new();
@@ -108,9 +107,12 @@ async fn main() -> io::Result<()> {
         let allowed = matches!(flag, "--data" | "--key-file")
             || flag == "--destination" && command != "pair"
             || match command {
-                "group" => matches!(flag, "--origin" | "--group" | "--mode"),
+                "group" => matches!(flag, "--origin" | "--group" | "--mode" | "--server-key"),
                 "" => matches!(flag, "--server-key" | "--user" | "--url"),
-                "connect" | "resume" => matches!(flag, "--origin" | "--server-key" | "--name"),
+                "connect" | "resume" => matches!(
+                    flag,
+                    "--origin" | "--server-key" | "--name" | "--group" | "--mode"
+                ),
                 "pair" => matches!(flag, "--origin" | "--name"),
                 "run" => flag == "--cwd",
                 "axon" | "share" | "desktop" => flag == "--mode",
@@ -128,7 +130,18 @@ async fn main() -> io::Result<()> {
     let get = |name: &str| options.get(OsStr::new(name)).filter(|v| !v.is_empty());
     let text = |name: &str| get(name).and_then(|v| v.to_str()).ok_or_else(usage);
     if command == "group" {
-        return group_host::run(text("--origin")?, text("--group")?, Path::new(get("--key-file").ok_or_else(usage)?), text("--mode")?).await.map_err(io::Error::other);
+        return group_host::run(
+            text("--origin")?,
+            text("--group")?,
+            Path::new(get("--key-file").ok_or_else(usage)?),
+            text("--mode")?,
+            get("--data").map(Path::new).unwrap_or(Path::new(".")),
+            get("--server-key")
+                .map(|_| text("--server-key").map(String::from))
+                .transpose()?,
+        )
+        .await
+        .map_err(io::Error::other);
     }
     let flag = if matches!(command, "pair" | "connect" | "resume") {
         "--name"
@@ -180,9 +193,21 @@ async fn main() -> io::Result<()> {
             return Err(usage());
         }
         local_identity(&dir, None, command == "connect")?;
-        return public_host::run(&dir, name.unwrap(), origin, pin, command == "connect")
-            .await
-            .map_err(io::Error::other);
+        let share = match (get("--group"), get("--mode")) {
+            (None, None) => None,
+            (Some(_), Some(_)) => Some((text("--group")?, text("--mode")?)),
+            _ => return Err(usage()),
+        };
+        return public_host::serve(
+            &dir,
+            name.unwrap(),
+            origin,
+            pin,
+            command == "connect",
+            share,
+        )
+        .await
+        .map_err(io::Error::other);
     }
     if command == "approve-join" {
         println!("{}", join::approve(&dir)?);

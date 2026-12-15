@@ -3,20 +3,21 @@ import {once} from "node:events";
 import {spawn} from "node:child_process";
 import {createInterface} from "node:readline";
 import {readFileSync,mkdtempSync,writeFileSync,rmSync} from "node:fs";
-import {randomBytes} from "node:crypto";
+import {randomBytes,sign,createPrivateKey} from "node:crypto";
 import assert from "node:assert/strict";
 import {test} from "node:test";
 import init,{Chat,principal} from "./dist/pkg/locus_private.js";
 await init({module_or_path:readFileSync(new URL("./dist/pkg/locus_private_bg.wasm",import.meta.url))});
 test("host enforces every actor, local ceiling, signed intent, live revocation and text-only effects",{timeout:15000},async t=>{
  const dir=mkdtempSync("/tmp/group-test-");
+ const door=randomBytes(32),issuer=principal(door);
  const seed=randomBytes(32), host=principal(seed), client=randomBytes(32),browser=principal(client),user="person:alice",group="test";
  writeFileSync(dir+"/key",seed,{mode:0o600});
  const server=new WebSocketServer({host:"127.0.0.1",port:0});
  t.after(()=>{server.close();rmSync(dir,{recursive:true})});
  await once(server,"listening");
  for (const mode of ["connect","chat"]) {
- const p=spawn(process.env.LOCUS??"../target/debug/locus",["group","--origin","http://127.0.0.1:"+server.address().port,"--group",group,"--key-file",dir+"/key","--mode",mode],{env:{...process.env,PLEXUS_DATA:dir}});
+ const p=spawn(process.env.LOCUS??"../target/debug/locus",["group","--origin","http://127.0.0.1:"+server.address().port,"--group",group,"--key-file",dir+"/key","--mode",mode,"--server-key",issuer],{env:{...process.env,PLEXUS_DATA:dir}});
  p.stderr.pipe(process.stderr);
  t.after(()=>p.kill());
  const [ws]=await once(server,"connection");
@@ -24,12 +25,15 @@ test("host enforces every actor, local ceiling, signed intent, live revocation a
  const rpc=async data=>{ws.send(typeof data==="string"?data:JSON.stringify(data));return JSON.parse((await once(ws,"message"))[0])};
  assert.equal((await rpc("a".repeat(64))).host,host);
  const actors=[user,browser,host,"agent:inbox","app:menger"];
- const policy=(actors,cap=true)=>rpc({op:"policy",cap,actors}).then(r=>r.ok);
+ const policy=(actors,cap=true)=>rpc({op:"policy",cap,actors,generation:"first"}).then(r=>r.ok);
  async function start({prefix,revisions}){
  const id=prefix+randomBytes(16).toString("hex");
  const [read,write]=revisions.map((rev,i)=>new Chat(client,group,host,user,id,i===0,rev,Math.floor(Date.now()/1000)));
  const meta={id,browser,user};
- const v={...meta,op:"open",read:JSON.parse(read.request()),write:JSON.parse(write.request())};
+ const permit={group,host,user,browser,generation:"first",revision:0,operations:["chat"]},expires=Math.floor(Date.now()/1000)+9;
+ const key=createPrivateKey({key:Buffer.concat([Buffer.from("302e020100300506032b657004220420","hex"),door]),type:"pkcs8",format:"der"});
+ const signature=sign(null,Buffer.from(JSON.stringify(["plexus/computer/v1",permit,id,expires])),key).toString("hex");
+ const v={...meta,op:"open",delegation:{permit,expires,nonce:id,signature},read:JSON.parse(read.request()),write:JSON.parse(write.request())};
  return {v,read,write,meta,result:await rpc(v)};
  }
  for (const a of actors) assert.ok((await start(await policy(actors.filter(x=>x!==a)))).result.denied);

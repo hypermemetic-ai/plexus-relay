@@ -88,10 +88,14 @@ mod listener {
 
     type InboxClient = <SimpleInbox as PeerInterface>::Client;
 
+    type Gate = dyn Fn(&str, i64, &str, &str, &plexus::Raw) -> Result<plexus::Raw, plexus::Failure>
+        + Send
+        + Sync;
     #[derive(Clone)]
     pub struct Door {
         store: RelayStore,
         me: Arc<Identity>,
+        gate: Option<Arc<Gate>>,
     }
 
     impl Door {
@@ -99,7 +103,21 @@ mod listener {
             Self {
                 store,
                 me: Arc::new(me),
+                gate: None,
             }
+        }
+
+        /// Called only on the mutually pinned host connection. The host,
+        /// admission and owner are resolved here, never taken from JSON.
+        pub fn with_computers(
+            mut self,
+            gate: impl Fn(&str, i64, &str, &str, &plexus::Raw) -> Result<plexus::Raw, plexus::Failure>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            self.gate = Some(Arc::new(gate));
+            self
         }
 
         pub async fn serve(&self, tcp: TcpListener) -> io::Result<()> {
@@ -170,6 +188,15 @@ mod listener {
                 &mut server,
                 relay_door::RelayDoor::NAMESPACE,
             );
+            if let Some(gate) = self.gate.clone() {
+                let pin = key.clone();
+                let user = admission.user.clone();
+                let name = admission.destination.clone();
+                server.method("computer.permit", move |params| {
+                    let r = gate(&pin, id, &user, &name, &params);
+                    async move { r }
+                });
+            }
             server.hello(&door_interface(&admission.user, &admission.destination));
             let (conn, offered, driver) =
                 peer::accept(wrap(channel), Caller::new(key.clone()), Arc::new(server)).await?;
@@ -178,6 +205,17 @@ mod listener {
                     io::ErrorKind::InvalidData,
                     "expected SimpleInbox",
                 ));
+            }
+            // Do not route application traffic to pre-policy daemons.
+            let mut driver = Box::pin(driver);
+            if self.gate.is_some() {
+                let version = tokio::select! {
+                    result=conn.call("computer.version",())=>result.map_err(io::Error::other)?,
+                    _=&mut driver=>return Err(io::Error::other("host disconnected before version")),
+                };
+                if version.get() != "1" {
+                    return Err(io::Error::other("update Locus to use computer permissions"));
+                }
             }
             let client = SimpleInbox::client(conn);
             let session = self
