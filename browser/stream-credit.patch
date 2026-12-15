@@ -1,5 +1,15 @@
 --- a/plexus-rt.ts
 +++ b/plexus-rt.ts
+@@ -113,6 +113,8 @@
+     this.u8.set(header, at);
+     const kind = this.binary ? x.read_binary!(header.length) : x.read(header.length);
++    // Decoding an otherwise valid open can grow memory, detaching the
++    // old typed arrays even when input() already had room for the bytes.
++    this.views();
+     if (kind < 0) {
+-      this.views();
+       this.error = dec.decode(this.u8.subarray(x.output(), x.output() + x.output_len()));
+       return kind;
 @@ -180,4 +180,6 @@
  /// Bytes out, bytes in. A WebSocket, a pipe, a worker's port, or `pair()`.
  export interface Channel {

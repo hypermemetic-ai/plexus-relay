@@ -1,5 +1,6 @@
 // The caller owns the authenticated MLS session. Its exchange callback must
 // carry the entire offer and answer through that same session. Abort on loss.
+import {displayView,sourceViews} from "./tabs.js";
 import Keyboard from "./novnc/core/input/keyboard.js";
 import RFB from "./novnc/core/rfb.js";
 import {releaseCapture} from "./novnc/core/util/events.js";
@@ -9,7 +10,7 @@ import { openDataChannel, leasedAnswer } from "./webrtc.js";
 export async function openDesktop(target, { mode, exchange, signal, rtc = {}, native = false }) {
   if (mode !== "control" && mode !== "view") throw Error("Invalid desktop mode");
   const request = crypto.randomUUID();
-  let wire, setFit;
+  let wire, setFit, normalized = false;
   const video = native ? document.createElement("video") : null;
   const live = await openDataChannel({
     label: native ? "desktop-input/1" : "rfb", rtc, signal, timeout: 80000,
@@ -34,7 +35,7 @@ export async function openDesktop(target, { mode, exchange, signal, rtc = {}, na
           video.srcObject = null;
           video.remove();
         }, { once: true });
-        if (mode === "control") bindInput(video, channel, ended);
+        if (mode === "control") bindInput(video, channel, ended, () => { normalized = true });
         return new Promise(resolve => {
           let playing = false, opened = false;
           const ready = () => { if (playing && opened) resolve(); };
@@ -56,10 +57,20 @@ export async function openDesktop(target, { mode, exchange, signal, rtc = {}, na
       return new Promise(resolve => display.addEventListener("connect", resolve, { once: true, signal: ended }));
     },
   });
-  return { ...live, setFit, diagnostics: diagnostics(target, wire, live, mode === "control") };
+  const views = video ? sourceViews(video,wire,mode==="control",live.ended,()=>normalized) : {};
+  return { ...live, ...views, setFit, diagnostics: diagnostics(target, wire, live, mode === "control") };
 }
 
 export async function openPairedDesktop(target, session, { mode, signal, native = false } = {}) {
+  if (session.openView && native && globalThis.createImageBitmap && HTMLCanvasElement.prototype.captureStream)
+    return session.openView(target, {mode,signal}, {
+      source:openHost,
+      display:(...args)=>displayView(...args,bindInput,diagnostics),
+    });
+  return openHost(target,session,{mode,signal,native});
+}
+
+async function openHost(target, session, {mode,signal,native}) {
   const host = await session.desktop();
   const rtc = await session.routes();
   const stopped = new AbortController();
@@ -145,7 +156,7 @@ function diagnostics(target, channel, live, control) {
 
 // Only input uses the ordered channel. Screen geometry comes from the
 // decoded track. Account for object-fit: contain and black bars.
-function bindInput(video, channel, signal) {
+function bindInput(video, channel, signal, onNormalized) {
   const send = bytes => {
     if (!signal.aborted && channel.readyState === "open") channel.send(bytes);
   };
@@ -171,7 +182,7 @@ function bindInput(video, channel, signal) {
   let normalized = false;
   channel.binaryType = "arraybuffer";
   channel.addEventListener("message", ({data}) => {
-    if (data.byteLength === 9 && new TextDecoder().decode(data) === "pointer/1") normalized = true;
+    if (data.byteLength === 9 && new TextDecoder().decode(data) === "pointer/1") { normalized = true; onNormalized?.() }
   }, {signal});
   const point = mask => send(Uint8Array.of(normalized ? 0x85 : 5,mask,x >> 8,x,y >> 8,y));
   function move(event) {

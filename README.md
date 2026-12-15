@@ -90,6 +90,14 @@ The native path needs `/usr/bin/ffmpeg` with the `libvpx` VP8 encoder on the nod
 
 With native control the browser uses its local pointer. The host requests separate cursor updates from RFB so video can omit the delayed copy. A provider that permanently embeds its cursor can still show both. View-only streams keep the host cursor.
 
+A client that implements `session.openView` can share the native track
+between authorized tabs for one browser pairing. The host still has one
+encrypted WebRTC session. `browser/tabs.js` uses a private port per view
+with at most one unacknowledged image per port. The sending end rejects
+input from passive views and releases held inputs when a view leaves.
+The embedding app owns tab admission, the overall expiry and any
+handoff. A new source must open a fresh, authorized host session.
+
 For a local diagnostic run, set `RELAY_DESKTOP_STATS=1` in the node environment before starting the test host. Summary lines show bytes, write counts, total and maximum elapsed microseconds per operation over each active window and at disconnect. The native stages are `input_write`, `capture` (count of local updates and time waiting for each, including idle time), `vp8_encode` (including transfer to FFmpeg) and `video_send` (delivery to the local WebRTC stack). The previous path records `screen_enqueue` and `rfb_write`. These are local timings. They omit key values, pointer positions, peer addresses and screen data.
 
 Run `node --test check/desktop.test.mjs` after building the browser and the check-service, relay and check-turn binaries as in `check/run.sh`. The fixture sends a known input to a synthetic screen, then waits for its matching colour in Chromium. It tests direct and forced TURN routes, guards against an unrelated early redraw and exercises revocation for both protocols.
