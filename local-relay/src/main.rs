@@ -11,6 +11,8 @@ mod terminal_cli;
 
 use plexus::PeerInterface;
 use plexus::tls::Identity;
+#[cfg(unix)]
+use plexus_dispatch::Dispatch;
 use plexus_locus::{Locus, devices::Devices, join, pairing};
 
 const USAGE: &str = "\
@@ -372,7 +374,7 @@ async fn main() -> io::Result<()> {
             }
             #[cfg(unix)]
             "run" | "join" => {
-                let client = terminal_cli::bind(conn).await?;
+                let client = Dispatch::client(conn);
                 let id = if command == "run" {
                     let cwd = get("--cwd")
                         .map_or_else(std::env::current_dir, |p| Ok(PathBuf::from(p)))?;

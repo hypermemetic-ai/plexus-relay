@@ -20,10 +20,9 @@ Call `dispatch.start` to open a session, `dispatch.write` to send input and
 `dispatch.events` to follow the structured response. Use `dispatch.watch`
 for terminal output.
 
-Existing clients can still call `locus.*` on the same sessions. The owner
-listener keeps its original handshake. The new `locus run` and `locus join`
-commands check `dispatch._hash` before using the generated client. Update and
-restart the running daemon when upgrading the CLI.
+The owner CLI checks the Dispatch interface hash at connection time.
+Paired browsers use the Echo handshake and bind the generated terminal
+client at `dispatch._hash`. Upgrade the daemon and clients together.
 
 [plexus-desktop](plexus-desktop/README.md) owns desktop sessions, TURN settings and transfer permissions. The locus supplies the authenticated device and its current access.
 
@@ -205,11 +204,6 @@ Before starting the daemon, put `locus.json` in its destination data directory. 
   "env": {"HOME": "/home/owner", "TERM": "xterm-256color", "PATH": "/usr/bin:/bin"}
 }
 ```
-
-On paired and group terminal channels, `computer.access` includes the
-`dispatch` interface hash for every terminal reader, including watch-only
-devices. Older hosts omit the field. The browser chooses the interface from
-this response and checks its hash before invoking it.
 
 The private `computer.access` response includes `choices.folders` and
 `choices.agents` only for a paired or terminal session authorized for both

@@ -2,9 +2,10 @@
 #[cfg(unix)]
 use futures::StreamExt;
 use plexus::{
-    Connection, Server,
+    Connection, PeerInterface, Server,
     tls::{Dial, Identity, Listen},
 };
+use plexus_dispatch::Dispatch;
 #[cfg(unix)]
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetwinsize, tcsetattr};
 #[cfg(unix)]
@@ -101,7 +102,7 @@ pub async fn connect(dir: &Path, me: &Identity) -> io::Result<Connection> {
     let url = format!("wss://127.0.0.1:{port}/");
     timeout(Duration::from_secs(10), async {
         let (wire, _) = Dial::new(me, me.principal())?.connect(&url).await?;
-        let (conn, driver) = Connection::new(wire, Some(plexus_locus::OWNER_HELLO));
+        let (conn, driver) = Connection::new(wire, Some(Dispatch::HASH));
         tokio::spawn(driver);
         conn.ready().await.map_err(io::Error::other)?;
         Ok(conn)
@@ -110,40 +111,13 @@ pub async fn connect(dir: &Path, me: &Identity) -> io::Result<Connection> {
 }
 
 #[cfg(unix)]
-pub use interactive::{bind, join, start};
+pub use interactive::{join, start};
 #[cfg(unix)]
 mod interactive {
     use super::*;
-    use plexus::PeerInterface;
-    use plexus_dispatch::{Dispatch, dispatch::Frame};
+    use plexus_dispatch::dispatch::Frame;
 
     type Client = <Dispatch as PeerInterface>::Client;
-
-    pub async fn bind(conn: Connection) -> io::Result<Client> {
-        // The owner hello predates Dispatch. Only run and join need its interface.
-        let hash = timeout(
-            Duration::from_secs(10),
-            conn.call(
-                &format!("{}._hash", Dispatch::NAMESPACE),
-                serde_json::json!({}),
-            ),
-        )
-        .await?;
-        let incompatible = || {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Incompatible Dispatch interface. Update and restart the running Locus daemon.",
-            )
-        };
-        match hash {
-            Ok(raw) if serde_json::from_str::<&str>(raw.get())? == Dispatch::HASH => {
-                Ok(Dispatch::client(conn))
-            }
-            Ok(_) => Err(incompatible()),
-            Err(e) if e.code() == Some("not-found") => Err(incompatible()),
-            Err(e) => Err(io::Error::other(e)),
-        }
-    }
 
     fn window_size() -> Option<(u16, u16)> {
         let window = tcgetwinsize(io::stdin()).ok()?;

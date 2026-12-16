@@ -5,7 +5,6 @@
 mod agent_desktop;
 pub mod computer;
 mod device_access;
-mod dispatch_compat;
 pub use device_access::devices;
 #[cfg(test)]
 extern crate self as plexus_locus;
@@ -70,14 +69,9 @@ fn authorized_service(
     })
 }
 
-/// The machine-key listener keeps its original handshake for existing CLIs.
-/// Terminal clients verify Dispatch separately at `dispatch._hash`.
-pub const OWNER_HELLO: &str = dispatch_compat::LEGACY_HASH;
-
 /// The owner and each authorized device mount handles to the same sessions.
 fn mount_dispatch(server: &mut Server, terminal: Dispatch) {
     plexus_dispatch::dispatch::serve(terminal, server, Dispatch::NAMESPACE);
-    dispatch_compat::register(server);
 }
 
 /// The computer's controller for authorized Plexus services.
@@ -393,7 +387,7 @@ impl Locus {
             "devices",
         );
         mount_dispatch(&mut server, self.terminal.clone());
-        server.hello(OWNER_HELLO);
+        server.hello(Dispatch::HASH);
         Arc::new(server)
     }
 

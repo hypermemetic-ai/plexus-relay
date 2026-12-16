@@ -1,6 +1,6 @@
 //! A machine obtains authority only for a leaf authenticated by its own MLS
 //! session. The connection ends if a renewal is missed or policy changes.
-use plexus::{Connection, PeerInterface, Server};
+use plexus::{Connection, Server};
 use plexus_dispatch::Dispatch;
 use plexus_permissions::computer::{Delegation, Permit};
 use plexus_permissions::receipt::Receipt;
@@ -59,15 +59,10 @@ impl Remote {
 }
 
 fn access(permit: &Permit, workload: &str, terminal: &Dispatch) -> serde_json::Value {
-    let read = matches!(workload, "paired" | "terminal.read")
-        && permit.operations.contains("terminal.read");
-    let write = read && permit.operations.contains("terminal.write");
+    let write = matches!(workload, "paired" | "terminal.read")
+        && permit.operations.contains("terminal.read")
+        && permit.operations.contains("terminal.write");
     let mut reply = json!({"canWrite":write});
-    if read {
-        // Older hosts omit this field. Clients can select the interface
-        // before binding, without retrying a refused call under another name.
-        reply["dispatch"] = json!(Dispatch::HASH);
-    }
     if write {
         reply["choices"] = json!(terminal.launch_choices());
     }
@@ -142,10 +137,10 @@ mod tests {
             revision: 0,
             operations: ["desktop.view".to_owned(), "terminal.read".to_owned()].into(),
         };
-        for workload in ["paired", "terminal.read"] {
+        for workload in ["paired", "desktop.view", "terminal.read"] {
             assert_eq!(
                 access(&permit, workload, &terminal),
-                json!({"canWrite":false, "dispatch":Dispatch::HASH})
+                json!({"canWrite":false})
             );
         }
         permit.operations.insert("terminal.write".into());
@@ -158,7 +153,7 @@ mod tests {
         for workload in ["paired", "terminal.read"] {
             assert_eq!(
                 access(&permit, workload, &terminal),
-                json!({"canWrite":true, "dispatch":Dispatch::HASH, "choices":{"folders":[],"agents":{}}})
+                json!({"canWrite":true, "choices":{"folders":[],"agents":{}}})
             );
         }
         permit.operations.remove("terminal.read");

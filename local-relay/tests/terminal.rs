@@ -176,7 +176,7 @@ fn owner_runs_in_a_terminal_and_rejoins_the_same_log_by_offset() {
             .connect(&url)
             .await
             .unwrap();
-        let (connection, drive) = Connection::new(wire, Some(plexus_locus::OWNER_HELLO));
+        let (connection, drive) = Connection::new(wire, Some(Dispatch::HASH));
         tokio::spawn(drive);
         let client = Dispatch::client(connection);
         tokio::time::timeout(LIMIT, async {
@@ -238,7 +238,7 @@ async fn loopback_requires_the_machine_key_even_when_the_port_and_pin_are_known(
         let url = url.clone();
         async move {
             let (wire, _) = dial.connect(&url).await?;
-            let (conn, drive) = Connection::new(wire, Some(plexus_locus::OWNER_HELLO));
+            let (conn, drive) = Connection::new(wire, Some(Dispatch::HASH));
             tokio::spawn(drive);
             conn.ready().await.map_err(std::io::Error::other)?;
             Dispatch::client(conn)
@@ -262,8 +262,41 @@ async fn loopback_requires_the_machine_key_even_when_the_port_and_pin_are_known(
     );
 }
 
+async fn read(conn: &Connection, method: &str) -> Value {
+    let raw = conn.call(method, json!({})).await.unwrap();
+    serde_json::from_str(raw.get()).unwrap()
+}
+
+async fn assert_dispatch_only(server: std::sync::Arc<plexus::Server>, hello: &str) -> Connection {
+    let (wire, local) = plexus::pair();
+    tokio::spawn(server.serve(local));
+    let (conn, drive) = Connection::new(wire, Some(hello));
+    tokio::spawn(drive);
+    conn.ready().await.unwrap();
+
+    let tree = read(&conn, "_tree").await;
+    let roots = tree.as_array().unwrap();
+    assert_eq!(roots.iter().filter(|p| p["place"] == "dispatch").count(), 1);
+    assert!(!roots.iter().any(|p| p["place"] == "locus"));
+    assert_eq!(read(&conn, "dispatch._hash").await, Dispatch::HASH);
+    let ir = read(&conn, "dispatch._ir").await;
+    assert_eq!(ir["activation"], "dispatch");
+    assert_eq!(ir["hash"], Dispatch::HASH);
+    for method in [
+        "locus._hash",
+        "locus._ir",
+        "locus._stores",
+        "locus.sessions",
+        "locus.start",
+    ] {
+        let error = conn.call(method, json!({})).await.unwrap_err();
+        assert_eq!(error.code(), Some("not-found"), "{method}: {error}");
+    }
+    conn
+}
+
 #[tokio::test]
-async fn dispatch_and_existing_clients_share_sessions_and_require_write_access() {
+async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
     let dir = tempfile::tempdir().unwrap();
     let config = json!({"programs":{"check":["/bin/true"]},"folders":[dir.path()]});
     fs::write(dir.path().join("locus.json"), config.to_string()).unwrap();
@@ -271,25 +304,19 @@ async fn dispatch_and_existing_clients_share_sessions_and_require_write_access()
     let relay = Identity::generate().unwrap();
     let host = Locus::open(dir.path(), &owner, relay.principal(), "person", "work").unwrap();
 
-    let (wire, local) = plexus::pair();
-    tokio::spawn(host.owner_server().serve(local));
-    // A previously installed owner CLI pins this hello, then calls locus.*.
-    let (conn, drive) = Connection::new(wire, Some("fcf27c9ab423279a"));
-    tokio::spawn(drive);
-    conn.ready().await.unwrap();
-    let session = Dispatch::client(conn.clone())
-        .start(
-            "check".into(),
-            dir.path().display().to_string(),
-            None,
-            None,
-            None,
-        )
+    let owner = assert_dispatch_only(host.owner_server(), Dispatch::HASH).await;
+    let paired = assert_dispatch_only(
+        plexus_locus::paired_server(host.shared_terminal()),
+        plexus_locus::echo::HASH,
+    )
+    .await;
+    let cwd = dir.path().display().to_string();
+    let session = Dispatch::client(owner)
+        .start("check".into(), cwd, None, None, None)
         .await
         .unwrap();
-    let sessions = conn.call("locus.sessions", json!({})).await.unwrap();
     assert_eq!(
-        serde_json::from_str::<Value>(sessions.get()).unwrap()[0]["id"],
+        read(&paired, "dispatch.sessions").await[0]["id"],
         session.id
     );
 
@@ -323,74 +350,63 @@ async fn dispatch_and_existing_clients_share_sessions_and_require_write_access()
         let (reader, drive) = Connection::new(client, Some(plexus_locus::echo::HASH));
         tokio::spawn(drive);
         reader.ready().await.unwrap();
-        let access = reader.call("computer.access", json!({})).await.unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(access.get()).unwrap(),
-            json!({"canWrite":false,"dispatch":Dispatch::HASH})
+            read(&reader, "computer.access").await,
+            json!({"canWrite":false})
         );
-        for route in ["dispatch", "locus"] {
-            let sessions = reader
-                .call(&format!("{route}.sessions"), json!({}))
-                .await
-                .unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(sessions.get()).unwrap()[0]["id"],
-                session.id
-            );
-            let mut frames = reader
-                .stream(&format!("{route}.watch"), json!({"id":session.id}))
-                .unwrap();
-            let frame = tokio::time::timeout(LIMIT, frames.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert!(serde_json::from_str::<Value>(frame.get()).unwrap()["screen"].is_object());
-            drop(frames);
-            for (method, args) in [
-                ("start", json!({"kind":"check","cwd":dir.path()})),
-                ("write", json!({"id":session.id,"keys":"eA=="})),
-            ] {
-                let error = reader
-                    .call(&format!("{route}.{method}"), args)
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.code(), Some("forbidden"), "{route}.{method}: {error}");
-            }
+        assert_eq!(read(&reader, "dispatch._hash").await, Dispatch::HASH);
+        assert_eq!(
+            read(&reader, "dispatch.sessions").await[0]["id"],
+            session.id
+        );
+        let mut frames = reader
+            .stream("dispatch.watch", json!({"id":session.id}))
+            .unwrap();
+        let frame = tokio::time::timeout(LIMIT, frames.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(serde_json::from_str::<Value>(frame.get()).unwrap()["screen"].is_object());
+        drop(frames);
+        for (method, args) in [
+            ("dispatch.start", json!({"kind":"check","cwd":dir.path()})),
+            ("dispatch.write", json!({"id":session.id,"keys":"eA=="})),
+            ("locus.sessions", json!({})),
+            ("locus._hash", json!({})),
+            ("locus._ir", json!({})),
+        ] {
+            let error = reader.call(method, args).await.unwrap_err();
+            assert_eq!(error.code(), Some("forbidden"), "{method}: {error}");
         }
     }
 }
 
 #[tokio::test]
-async fn cli_requires_dispatch_before_joining_an_older_or_incompatible_daemon() {
+async fn cli_requires_dispatch_at_the_owner_handshake() {
     use plexus::tls::Listen;
     let dir = tempfile::tempdir().unwrap();
     let key = dir.path().join("relay.key");
     fs::write(&key, [99u8; 32]).unwrap();
     let owner = Identity::from_key_file(key).unwrap();
-    for wrong_hash in [false, true] {
-        let mut server = plexus::Server::new();
-        server.hello(plexus_locus::OWNER_HELLO);
-        if wrong_hash {
-            server.method("dispatch._hash", |_| async { plexus::raw(&"different") });
-        }
-        let address = Listen::new(&owner, [owner.principal()])
-            .unwrap()
-            .spawn("127.0.0.1:0".parse().unwrap(), std::sync::Arc::new(server))
-            .await
-            .unwrap();
-        fs::write(dir.path().join("terminal.port"), address.port().to_string()).unwrap();
-        let command = tokio::process::Command::new(env!("CARGO_BIN_EXE_locus"))
-            .args(["join", "1", "--data"])
-            .arg(dir.path())
-            .kill_on_drop(true)
-            .output();
-        let result = tokio::time::timeout(LIMIT, command).await.unwrap().unwrap();
-        let message = String::from_utf8_lossy(&result.stderr);
-        assert!(!result.status.success());
-        assert!(
-            message.contains("Update and restart the running Locus daemon"),
-            "{message}"
-        );
-    }
+    let mut server = plexus::Server::new();
+    server.hello("unrelated");
+    let address = Listen::new(&owner, [owner.principal()])
+        .unwrap()
+        .spawn("127.0.0.1:0".parse().unwrap(), std::sync::Arc::new(server))
+        .await
+        .unwrap();
+    fs::write(dir.path().join("terminal.port"), address.port().to_string()).unwrap();
+    let command = tokio::process::Command::new(env!("CARGO_BIN_EXE_locus"))
+        .args(["join", "1", "--data"])
+        .arg(dir.path())
+        .kill_on_drop(true)
+        .output();
+    let result = tokio::time::timeout(LIMIT, command).await.unwrap().unwrap();
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success());
+    assert!(
+        message.contains(Dispatch::HASH) && message.contains("unrelated"),
+        "{message}"
+    );
 }
