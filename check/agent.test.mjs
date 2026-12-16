@@ -95,7 +95,9 @@ test("Axon controls a private editor and honors human supervision",{timeout:5500
   assert(current.principal.includes(key));
   await assert.rejects(supervise("pause","wrong"));
   await assert.rejects(supervise("takeover",current.principal));
-  await owner("desktop",person,"--mode","control");
+  // App2 starts the permitted mode immediately. Watch the running agent
+  // before granting the browser control for the takeover check.
+  await owner("desktop",person,"--mode","view");
   const app=join(process.env.MENGER_LAYERS_ROOT,"app/chat");
   for(const name of ["desktop-panel.js","routes.js"]){
     await page.route("**/"+name,r=>r.fulfill({path:join(app,name),contentType:"application/javascript"}));
@@ -106,11 +108,11 @@ test("Axon controls a private editor and honors human supervision",{timeout:5500
   await page.addStyleTag({path:join(app,"margin.css")});
   await page.evaluate(async html=>{
     document.body.innerHTML='<button id="desktop-open">Watch</button>'+html;
-    (await import("/desktop-panel.js")).desktopPanel().bind(session,"studio",false);
+    const permissions = async () => ["desktop.view", "desktop.control"];
+    (await import("/desktop-panel.js")).desktopPanel().bind(session,"studio",false,permissions);
   },markup);
   const button=id=>page.locator("#desktop-"+id);
   await button("open").click();
-  await button("view").click();
   await page.waitForFunction(()=>document.querySelector("#desktop-state").textContent==="View only");
   await button("pause").click();
   await page.getByText("Resume",{exact:true}).waitFor();
@@ -131,6 +133,7 @@ test("Axon controls a private editor and honors human supervision",{timeout:5500
   for(const args of [["type","--text","denied"],["inspect"],["snapshot"],["recall","--ago-ms","0"]]){
     await assert.rejects(call(...args));
   }
+  await owner("desktop",person,"--mode","control");
   const [second,info]=proc(locus,["axon",key,"--mode","input,observe",...flags]);
   await cli("enroll","studio",...(await info.next()).value.split(" "));
   await assert.rejects(supervise("pause",current.principal));
