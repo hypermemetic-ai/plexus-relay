@@ -88,7 +88,7 @@ test("Axon controls a private editor and honors human supervision",{timeout:5500
   const image=JSON.parse((await run(vision,["studio","image","--region","0","250","400","100"],{env})).stdout);
   assert.match(image.url,/^data:image\/jpeg;base64,/);
   const change=await call("wait-for-change","--after",String(before.revision));
-  assert(change.revision>before.revision);
+  assert(change.some.revision>before.revision);
   await page.evaluate(async()=>{window.session=await device.connect();window.desktop=await session.desktop()});
   const supervise=(a,id)=>page.evaluate(([a,id])=>desktop.supervise(a,id),[a,id]);
   const current=await supervise("status","");

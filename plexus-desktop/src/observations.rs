@@ -28,6 +28,7 @@ struct Grant {
 }
 #[derive(Default)]
 struct State {
+    capture_generation: u64,
     crop: Option<Crop>,
     fingerprint: Option<u64>,
     hashing: std::hash::RandomState,
@@ -302,6 +303,7 @@ impl Hub {
             tokio::task::spawn_blocking(move || super::video::sample_native(hub, slot));
         }
         Ok(Subscription {
+            capture_generation: state.capture_generation,
             ctx: ctx.clone(),
             tick,
             cancel,
@@ -335,12 +337,12 @@ impl Hub {
             });
         }
         tokio::select! {biased;
-            _=sub.cancel.changed()=>Err(DesktopError::Denied),
+            _=sub.cancel.changed()=>Err(sub.interrupted()),
             _=sub.ctx.closed.changed()=>Err(DesktopError::Denied),
             _=tokio::time::sleep_until(sub.until)=>Err(DesktopError::Denied),
             result=tokio::time::timeout(Duration::from_secs(45),rx)=>{
-                if (ctx.writable)().is_none() || sub.cancel.has_changed().unwrap_or(true){return Err(DesktopError::Denied)}
-                result.ok().and_then(Result::ok).ok_or(DesktopError::Unavailable)?
+                sub.check()?;
+                result.map_err(|_| DesktopError::Unavailable)?.map_err(|_| DesktopError::Unavailable)?
             }
         }
     }
@@ -382,6 +384,7 @@ impl Hub {
     }
     pub(super) fn failed(&self) {
         let mut state = self.state.lock().unwrap();
+        state.capture_generation = state.capture_generation.wrapping_add(1);
         state.crop = None;
         state.latest = None;
         state.history.clear();
@@ -490,6 +493,7 @@ fn region_frame(
 }
 
 pub(super) struct Subscription {
+    capture_generation: u64,
     ctx: Context,
     tick: watch::Receiver<()>,
     cancel: watch::Receiver<()>,
@@ -498,25 +502,50 @@ pub(super) struct Subscription {
     last: Option<u64>,
 }
 impl Subscription {
-    pub(super) async fn next(&mut self) -> Option<Arc<Sample>> {
+    fn interrupted(&self) -> DesktopError {
+        match self.ctx.policy.hub.state.lock() {
+            Ok(state) if state.capture_generation == self.capture_generation => {
+                DesktopError::Denied
+            }
+            _ => DesktopError::Unavailable,
+        }
+    }
+
+    pub(super) fn check(&self) -> Result<(), DesktopError> {
+        if self.cancel.has_changed().unwrap_or(true) {
+            return Err(self.interrupted());
+        }
+        if self.ctx.closed.has_changed().unwrap_or(true)
+            || Instant::now() >= self.until
+            || (self.ctx.writable)().is_none()
+        {
+            return Err(DesktopError::Denied);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn next(&mut self) -> Result<Arc<Sample>, DesktopError> {
         loop {
             tokio::select! {biased;
-                _=self.cancel.changed()=>return None,
-                _=self.ctx.closed.changed()=>return None,
-                _=tokio::time::sleep_until(self.until)=>return None,
-                _=self.tick.changed()=>{}
+                _=self.cancel.changed()=>return Err(self.interrupted()),
+                _=self.ctx.closed.changed()=>return Err(DesktopError::Denied),
+                _=tokio::time::sleep_until(self.until)=>return Err(DesktopError::Denied),
+                changed=self.tick.changed()=>changed.map_err(|_| DesktopError::Unavailable)?
             }
-            let sample = self.ctx.policy.hub.state.lock().unwrap().latest.clone()?;
-            if self.cancel.has_changed().unwrap_or(true)
-                || self.ctx.closed.has_changed().unwrap_or(true)
-                || Instant::now() >= self.until
-                || (self.ctx.writable)().is_none()
-            {
-                return None;
-            }
+            let sample = self
+                .ctx
+                .policy
+                .hub
+                .state
+                .lock()
+                .map_err(|_| DesktopError::Unavailable)?
+                .latest
+                .clone();
+            self.check()?;
+            let sample = sample.ok_or(DesktopError::Unavailable)?;
             if sample.at >= self.start && self.last != Some(sample.revision) {
                 self.last = Some(sample.revision);
-                return Some(sample);
+                return Ok(sample);
             }
         }
     }
@@ -572,6 +601,33 @@ mod tests {
             jpeg: vec![1],
         })
     }
+    #[tokio::test]
+    async fn capture_failure_is_distinct_from_a_withdrawn_grant() {
+        let policy = crate::Policy::default();
+        let hub = &policy.hub;
+        let (_tx, rx) = watch::channel(());
+        let subscription = || Subscription {
+            ctx: policy.session("observer".into(), rx.clone(), || Some(true)),
+            tick: hub.tick.subscribe(),
+            cancel: hub.permission("observer", "changes").unwrap(),
+            capture_generation: hub.state.lock().unwrap().capture_generation,
+            until: Instant::now() + TTL,
+            start: Instant::now(),
+            last: None,
+        };
+        hub.set("observer", "changes").unwrap();
+        let mut pending = subscription();
+        hub.failed();
+        assert!(matches!(
+            pending.next().await,
+            Err(DesktopError::Unavailable)
+        ));
+        let mut next = subscription();
+        hub.set("observer", "no-changes").unwrap();
+        hub.set("observer", "changes").unwrap();
+        assert!(matches!(next.next().await, Err(DesktopError::Denied)));
+    }
+
     #[test]
     fn takeover_invalidates_existing_permits_and_blocks_regrant() {
         let policy = crate::Policy::default();
