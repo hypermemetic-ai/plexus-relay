@@ -653,10 +653,6 @@ pub mod desktop {
     }
 
     pub enum DesktopError {
-        /// No newer revision arrived before the deadline.
-        Timeout,
-        /// No retained frame at that time.
-        NoFrame,
         Denied,
         InvalidOffer,
         InvalidInput,
@@ -799,20 +795,26 @@ pub mod desktop {
             .await
         }
         /// Wait up to 30 seconds for a newer visual revision.
-        pub async fn wait_for_change(&self, after: u64) -> Result<Change, DesktopError> {
+        pub async fn wait_for_change(&self, after: u64) -> Result<Option<Change>, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
             let mut sub = ctx.policy.hub.subscribe(ctx, "changes")?;
-            tokio::time::timeout(Duration::from_secs(30), async move {
-                while let Some(frame) = sub.next().await {
-                    let change = frame.change();
-                    if change.revision > after {
-                        return Ok(change);
+            // A quiet screen is a successful poll. Cancellation and capture
+            // failure are reported by next(), including during the wait.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                match tokio::time::timeout_at(deadline, sub.next()).await {
+                    Ok(result) => {
+                        let change = result?.change();
+                        if change.revision > after {
+                            return Ok(Some(change));
+                        }
+                    }
+                    Err(_) => {
+                        sub.check()?;
+                        return Ok(None);
                     }
                 }
-                Err(DesktopError::Denied)
-            })
-            .await
-            .map_err(|_| DesktopError::Timeout)?
+            }
         }
 
         /// Crop source pixels before scaling. Up to 400000 pixels per request.
@@ -831,41 +833,40 @@ pub mod desktop {
         pub async fn snapshot(&self) -> Result<Frame, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
             let mut subscription = ctx.policy.hub.subscribe(ctx, "observe")?;
-            tokio::time::timeout(Duration::from_secs(45), subscription.next())
+            let sample = tokio::time::timeout(Duration::from_secs(45), subscription.next())
                 .await
-                .ok()
-                .flatten()
-                .map(|s| s.frame())
-                .ok_or(DesktopError::Unavailable)
+                .map_err(|_| DesktopError::Unavailable)??;
+            Ok(sample.frame())
         }
 
         /// Send the newest changed frame, coalescing updates for slow readers.
-        pub fn observe(&self) -> Result<impl Stream<Item = Frame>, DesktopError> {
+        pub fn observe(
+            &self,
+        ) -> Result<impl Stream<Item = Result<Frame, DesktopError>>, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
             let sub = ctx.policy.hub.subscribe(ctx, "observe")?;
             Ok(stream::unfold(sub, |mut sub| async move {
-                let frame = sub.next().await?.frame();
+                let frame = sub.next().await.map(|sample| sample.frame());
                 Some((frame, sub))
             }))
         }
 
         /// Changes carry geometry and revision only, never screen contents.
-        pub fn changes(&self) -> Result<impl Stream<Item = Change>, DesktopError> {
+        pub fn changes(
+            &self,
+        ) -> Result<impl Stream<Item = Result<Change, DesktopError>>, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
             let sub = ctx.policy.hub.subscribe(ctx, "changes")?;
             Ok(stream::unfold(sub, |mut sub| async move {
-                let event = sub.next().await?.change();
+                let event = sub.next().await.map(|sample| sample.change());
                 Some((event, sub))
             }))
         }
 
         /// Latest retained sample at least ago_ms old, scoped to this grant.
-        pub fn recall(&self, ago_ms: u32) -> Result<Frame, DesktopError> {
+        pub fn recall(&self, ago_ms: u32) -> Result<Option<Frame>, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            ctx.policy
-                .hub
-                .recall(ctx, ago_ms)?
-                .ok_or(DesktopError::NoFrame)
+            ctx.policy.hub.recall(ctx, ago_ms)
         }
 
         /// The node identifies the caller from the sealed channel alone.
@@ -887,7 +888,10 @@ pub mod desktop {
         pub fn revoke(&self) -> Result<(), DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
             let mut saved = true;
-            let _ = ctx.policy.hub.set(&ctx.principal, "off");
+            ctx.policy
+                .hub
+                .set(&ctx.principal, "off")
+                .map_err(|_| DesktopError::Unavailable)?;
             ctx.policy.grant.send_if_modified(|current| {
                 saved = ctx
                     .policy

@@ -78,6 +78,23 @@ async fn isolated_observers() {
         .unwrap()
         .unwrap();
     assert_eq!(f.revision, c.revision);
+    assert_eq!(
+        timeout(wait, bea.wait_for_change(0))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .revision,
+        c.revision
+    );
+    // A successful poll with no newer revision is an ordinary absence.
+    assert!(
+        timeout(Duration::from_secs(36), bea.wait_for_change(u64::MAX))
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     assert!(f.jpeg_base64.starts_with("/9j/"));
     assert_eq!((f.source_width, f.source_height), (800, 600));
     assert!(ada.recall(0).await.is_err());
@@ -110,7 +127,16 @@ async fn isolated_observers() {
     assert!(ada.recall(0).await.is_err());
     grant("ada", "no-observe");
     grant("ada", "observe");
-    assert!(timeout(wait, frames.next()).await.unwrap().is_none());
+    assert_eq!(
+        timeout(wait, frames.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .code(),
+        Some("denied")
+    );
+    assert!(frames.next().await.is_none());
     paint(0x556600);
     assert!(
         timeout(wait, changes.next())
@@ -122,7 +148,16 @@ async fn isolated_observers() {
             > f2.revision
     );
     drop(b);
-    assert!(timeout(wait, changes.next()).await.unwrap().is_none());
+    assert_eq!(
+        timeout(wait, changes.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .code(),
+        Some("denied")
+    );
+    assert!(changes.next().await.is_none());
     assert!(ada.snapshot().await.is_ok());
     p.revoke("ada", false);
     assert!(ada.snapshot().await.is_err());

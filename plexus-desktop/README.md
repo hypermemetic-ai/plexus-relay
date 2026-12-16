@@ -55,6 +55,13 @@ The last command lists the active observation grants for that key. Use `no-obser
 | `desktop.changes` | changes | Revision and source dimensions only |
 | `desktop.recall` | recall | Most recent retained frame at least `ago-ms` milliseconds old, or absent |
 
+A successful poll with no change in 30 seconds and a history lookup with
+no retained frame both return None. In the native JSON protocol this is
+`"none"`. Read a present frame or change under `some`. A revoked grant
+returns `denied`. A failed capture returns `unavailable`. Each ends an
+active observation with the error. Clients can retry after resolving the
+problem.
+
 Axon discovers these methods from the paired service. With an MLS-enabled Axon and an already enrolled device, run a single observation as follows. Supply your device key file, relay public principal and MLS address through the shell variables.
 
 ```sh
