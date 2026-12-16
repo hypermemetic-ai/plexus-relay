@@ -1,3 +1,4 @@
+import { ProvisioningClient } from "./provisioning.plexus.ts";
 import { DispatchClient } from "./dispatch.plexus.ts";
 import { type Connection, each } from "./plexus-rt.ts";
 
@@ -7,6 +8,13 @@ export async function bindTerminals(connection: Connection, access: unknown) {
     throw new Error("Invalid computer access reply");
   }
   return new Terminals(connection).bind();
+}
+
+export async function bindProvisioning(connection: Connection, access: unknown) {
+  if (!access || typeof access !== "object" || !("canProvision" in access) || access.canProvision !== true) {
+    throw new Error("Provider management is unavailable on this computer");
+  }
+  return new ProvisioningClient(connection).bind();
 }
 
 export class Terminals extends DispatchClient {

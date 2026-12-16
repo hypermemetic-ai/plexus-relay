@@ -3161,6 +3161,7 @@ dependencies = [
  "hex",
  "hkdf 0.12.4",
  "hmac 0.12.1",
+ "hpke-rs",
  "openssl",
  "p256 0.13.2",
  "plexus-credentials",
@@ -3187,6 +3188,7 @@ dependencies = [
  "url",
  "webauthn-rs-core",
  "webrtc",
+ "zeroize",
 ]
 
 [[package]]

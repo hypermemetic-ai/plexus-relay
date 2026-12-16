@@ -1,7 +1,7 @@
 import { Codec, Connection, type Channel } from "./plexus-rt.ts";
 import { EchoClient } from "./echo.plexus.ts";
 import { PrivateLink } from "./paired.ts";
-import { bindTerminals } from "./terminals.ts";
+import { bindProvisioning, bindTerminals } from "./terminals.ts";
 
 // Every field below is inside one MLS private message. Only a complete
 // reassembled frame is passed to the Plexus codec.
@@ -299,6 +299,8 @@ export async function openLocal(
         const { DesktopClient } = await import("./desktop.plexus.ts");
         return new DesktopClient(connection).bind();
       },
+      canProvision: !!access && typeof access === "object" && "canProvision" in access && access.canProvision === true,
+      provisioning: () => bindProvisioning(connection, access),
       terminals: () => bindTerminals(connection, access),
       async close() {
         stop();

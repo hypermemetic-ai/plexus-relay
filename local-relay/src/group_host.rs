@@ -59,6 +59,8 @@ struct Host {
     policy: Policy,
     modes: std::collections::BTreeSet<String>,
     issuer: Option<String>,
+    roster: String,
+    providers: plexus_locus::providers::Store,
     terminal: Dispatch,
     desktop: plexus_desktop::Policy,
     book: Book,
@@ -147,6 +149,8 @@ impl Host {
             issuer,
             modes,
             policy: Policy::default(),
+            roster: String::new(),
+            providers: plexus_locus::providers::Store::load(dir)?,
             terminal: Dispatch::new(
                 Box::new(plexus_dispatch::terminal::pty::Pty),
                 plexus_dispatch::Programs::load(&dir.join("locus.json"))?,
@@ -162,8 +166,14 @@ impl Host {
         let next: Policy = serde_json::from_value(v.clone())?;
         self.prefix = random()?;
         let mut revisions = vec![];
-        self.sessions
-            .retain(|_, s| s.live() && s.permit.still_valid(&self.policy, &next));
+        self.sessions.retain(|_, s| {
+            s.live()
+                && s.permit.still_valid(&self.policy, &next)
+                && (!self.providers.enabled()
+                    || s.permit.provider_peers.is_empty()
+                    || v["roster"].as_str() == Some(self.roster.as_str()))
+        });
+        self.roster = v["roster"].as_str().unwrap_or_default().to_owned();
         self.policy = next;
         for s in &self.scopes {
             let op = s.method.rsplit_once('.').unwrap().0;
@@ -224,6 +234,12 @@ impl Host {
                     && permit.generation == self.policy.generation
                     && permit.revision == self.policy.revision
             );
+            if self.providers.enabled() && !permit.provider_peers.is_empty() {
+                ensure!(
+                    plexus_permissions::computer::roster_hash(&permit.provider_peers)
+                        == self.roster
+                );
+            }
             permit.operations.retain(|op| {
                 self.modes.contains(op)
                     && self.policy.permits(op, user, browser, host)
@@ -290,6 +306,7 @@ impl Host {
                 id.into(),
                 lease.clone(),
                 self.terminal.clone(),
+                self.providers.clone(),
                 self.desktop.clone(),
                 closed,
                 v["audit"]

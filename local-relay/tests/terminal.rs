@@ -323,6 +323,7 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
     // Exercise the real method gate with the route metadata of each private channel.
     for workload in ["paired", "terminal.read"] {
         let permit = Permit {
+            provider_peers: Default::default(),
             group: "studio".into(),
             user: "person".into(),
             browser: "key:reader".into(),
@@ -342,6 +343,7 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
             "s".into(),
             plexus::PeerLease::until(std::future::pending()),
             host.shared_terminal(),
+            Default::default(),
             plexus_desktop::Policy::new(dir.path()),
             closed,
             None,

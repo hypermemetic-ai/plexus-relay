@@ -38,6 +38,8 @@ ed25519-dalek = "2"
 futures = "0.3"
 getrandom = "0.4"
 hkdf = "0.12"
+hpke-rs = { version = "0.7", features = ["rustcrypto"] }
+zeroize = "1"
 plexus-desktop = { path = "../plexus-desktop", default-features = false }
 
 plexus-rpc = { path = "../../plexus", features = ["tls"] }
@@ -74,7 +76,7 @@ serde_cbor_2 = "0.13"
 tokio = { version = "1", features = ["io-util", "net", "process", "rt-multi-thread"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["termios"] }
+rustix = { version = "1", features = ["termios","fs","process"] }
 
 [target.'cfg(any(target_os="macos",windows))'.dependencies]
 # The WebAuthn verifier needs OpenSSL. Link it into the host distribution.

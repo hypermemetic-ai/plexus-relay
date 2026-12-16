@@ -37,7 +37,12 @@ impl Remote {
         tx
     }
 
-    pub async fn check(&self, browser: &str, trace: &str) -> io::Result<Permit> {
+    pub async fn check(
+        &self,
+        browser: &str,
+        trace: &str,
+        provisioning: bool,
+    ) -> io::Result<Permit> {
         let [issuer, host, user, _] = &self.identity;
         let mut random = [0u8; 32];
         getrandom::fill(&mut random).map_err(|_| io::Error::other("random source"))?;
@@ -46,7 +51,7 @@ impl Remote {
             Duration::from_secs(3),
             self.door.call(
                 "computer.permit",
-                json!({"browser":browser,"nonce":nonce,"audit":trace}),
+                json!({"browser":browser,"nonce":nonce,"audit":trace,"provisioning":provisioning}),
             ),
         )
         .await?
@@ -63,6 +68,9 @@ fn access(permit: &Permit, workload: &str, terminal: &Dispatch) -> serde_json::V
         && permit.operations.contains("terminal.read")
         && permit.operations.contains("terminal.write");
     let mut reply = json!({"canWrite":write});
+    if write && !permit.provider_peers.is_empty() {
+        reply["canProvision"] = json!(true);
+    }
     if write {
         reply["choices"] = json!(terminal.launch_choices());
     }
@@ -104,6 +112,7 @@ pub fn server(
     session: String,
     lease: plexus::PeerLease,
     terminal: Dispatch,
+    profiles: crate::providers::Store,
     desktop: plexus_desktop::Policy,
     closed: tokio::sync::watch::Receiver<()>,
     reporter: Option<(String, mpsc::Sender<Receipt>)>,
@@ -116,9 +125,18 @@ pub fn server(
                 .for_browser(permit.browser.clone(), Some(control), || true)
                 .session(permit.browser.clone(), closed, move || Some(control))
         });
-    crate::echo_activation::session_server(terminal.with_write_access(move || write), ctx, |s| {
-        gate(s, &terminal, permit, workload, session, lease, reporter)
-    })
+    let providers = profiles.session();
+    let mut permit = permit;
+    if !profiles.enabled() {
+        permit.provider_peers.clear();
+    }
+    providers.admit(permit.clone(), lease.clone());
+    crate::echo_activation::session_server(
+        terminal.with_write_access(move || write),
+        providers,
+        ctx,
+        |s| gate(s, &terminal, permit, workload, session, lease, reporter),
+    )
 }
 
 #[cfg(test)]
@@ -129,6 +147,7 @@ mod tests {
     fn launch_choices_are_visible_only_on_a_writable_terminal_channel() {
         let terminal = Dispatch::default();
         let mut permit = Permit {
+            provider_peers: Default::default(),
             group: "studio".into(),
             user: "ada".into(),
             browser: "browser".into(),

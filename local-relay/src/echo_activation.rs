@@ -14,11 +14,12 @@ pub fn echo_server() -> Arc<plexus::Server> {
 }
 
 pub fn paired_server(terminal: Dispatch) -> Arc<plexus::Server> {
-    session_server(terminal, None, |_| {})
+    session_server(terminal, Default::default(), None, |_| {})
 }
 
 pub(crate) fn session_server(
     terminal: Dispatch,
+    providers: crate::providers::provisioning::Provisioning,
     context: Option<plexus_desktop::Context>,
     register: impl FnOnce(&mut plexus::Server),
 ) -> Arc<plexus::Server> {
@@ -49,7 +50,8 @@ pub(crate) fn session_server(
         });
     }
     plexus_desktop::mount(&mut server, context);
-    crate::mount_dispatch(&mut server, terminal);
+    crate::mount_dispatch(&mut server, providers.bind(&terminal));
+    crate::providers::provisioning::serve(providers, &mut server, "provisioning");
     register(&mut server);
     // Existing pages pin Echo at hello. The terminal client binds at dispatch._hash.
     server.hello(echo::Echo::HASH);

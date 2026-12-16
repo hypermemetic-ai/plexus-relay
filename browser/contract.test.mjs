@@ -14,7 +14,7 @@ for (const variant of ["renamed method", "changed parameter type"]) {
     const dir = mkdtempSync(join(root, "build/contract-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     for (const name of ["relay.ts", "channel.ts", "paired.ts", "terminals.ts", "pairing.ts", "storage.ts", "host.d.ts"]) cpSync(join(root, name), join(dir, name));
-    for (const name of ["simple-relay.plexus.ts", "outbox.plexus.ts", "echo.plexus.ts", "desktop.plexus.ts", "turn.plexus.ts", "transfer.plexus.ts", "dispatch.plexus.ts", "plexus-rt.ts", "pkg/plexus_mls_browser.d.ts"]) {
+    for (const name of ["simple-relay.plexus.ts", "outbox.plexus.ts", "echo.plexus.ts", "desktop.plexus.ts", "turn.plexus.ts", "transfer.plexus.ts", "dispatch.plexus.ts", "provisioning.plexus.ts", "plexus-rt.ts", "pkg/plexus_mls_browser.d.ts"]) {
       cpSync(join(root, "build", name), join(dir, name));
     }
     const config = JSON.parse(readFileSync(join(root, "tsconfig.json"), "utf8"));
@@ -210,4 +210,36 @@ test("malformed access, an older host without Dispatch, a denial or a mismatch s
       outcome === "wrong hash" ? /dispatch serves interface different/ : {code:outcome});
     assert.deepEqual(calls, ["dispatch._hash"]);
   }
+});
+
+test("provider management binds separately and relays an opaque, typed envelope only on request", async () => {
+  const {bindProvisioning} = await import("./dist/terminals.js");
+  const {ProvisioningClient} = await import("./dist/provisioning.plexus.js");
+  let calls = [];
+  const row={id:"team",group:"studio",peer:"test",provider:"gateway",profile:"lab",direction:"target",
+    method:"portable_key",scope:"code",version:1,duration:120,program:"code",project:"test",models:["team/writer"],state:"available",rotation:false};
+  const connection = {async call(method, args) {
+    calls.push(method);
+    if (method==="provisioning._hash") return ProvisioningClient.interface;
+    if (method==="provisioning.links") return [row];
+    if (method==="provisioning.offer") return "AQID";
+    if (method==="provisioning.accept") {
+      assert.deepEqual(args,{id:"team",request:"a".repeat(32),packet:"AQID"});
+      return {...row,state:"active",expires:120,request:args.request};
+    }
+    if(method==="provisioning.withdraw")return {...row,state:"withdrawn",rotation:true};
+    assert.fail(method);
+  }};
+  await assert.rejects(bindProvisioning(connection,{canWrite:true}),/unavailable/);
+  assert.deepEqual(calls,[]);
+  await assert.rejects(bindProvisioning({call:async()=>"old"},{canProvision:true}),/serves interface/);
+  const api=await bindProvisioning(connection,{canProvision:true});
+  const [link]=await api.links();
+  assert.equal(link.method,"portable-key");
+  assert.deepEqual(calls,["provisioning._hash","provisioning.links"]);
+  const request="a".repeat(32), packet=await api.offer(link.id,request);
+  assert.deepEqual(Array.from(packet),[1,2,3]);
+  const active=await api.accept(link.id,request,packet);
+  assert.equal(active.expires,120n);
+  assert.equal((await api.withdraw(link.id,request)).rotation,true);
 });

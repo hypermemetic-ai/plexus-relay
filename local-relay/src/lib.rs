@@ -10,6 +10,7 @@ pub use device_access::devices;
 extern crate self as plexus_locus;
 pub mod join;
 pub mod pairing;
+pub mod providers;
 mod store;
 #[cfg(test)]
 #[path = "../tests/support/paired.rs"]
@@ -94,6 +95,7 @@ pub struct Locus {
 /// connection of its own to `mls.db` for the daemon's reads.
 #[derive(Default)]
 pub(crate) struct Group {
+    providers: providers::Store,
     state: Mutex<Option<(Machine, Connection)>>,
     desktop: plexus_desktop::Policy,
     // A computer opts in at startup. This applies only to approved browser
@@ -266,6 +268,7 @@ impl Locus {
             expects: door_interface(user, destination),
             identity: [relay_key, me.principal(), user, destination].map(str::to_owned),
             group: Arc::new(Group {
+                providers: providers::Store::load(dir)?,
                 desktop: plexus_desktop::Policy::new(dir),
                 ..Default::default()
             }),
@@ -520,8 +523,10 @@ pub(crate) fn serve_device(
         });
     let writer = device.clone();
     let terminal = terminal.clone();
+    let provision = group.providers.session();
     let server = echo_activation::session_server(
         terminal.with_write_access(move || writer.can_write()),
+        provision.clone(),
         Some(context),
         |server| {
             for service in services {
@@ -543,7 +548,9 @@ pub(crate) fn serve_device(
         let mut label = [0; 16];
         getrandom::fill(&mut label).map_err(|_| io::Error::other("random source"))?;
         let trace = hex::encode(label);
-        let permit = remote.check(&principal, &trace).await?;
+        let permit = remote
+            .check(&principal, &trace, group.providers.enabled())
+            .await?;
         let local = device_access::writable(&group, &principal)
             .ok_or_else(|| io::Error::other("no local admission"))?;
         let mut effective = permit.clone();
@@ -560,6 +567,7 @@ pub(crate) fn serve_device(
                 plexus_mls::paired::accept(link.channel, &principal, &permit.host, &permit.group)
                     .await?;
             let mut server = server;
+            provision.admit(effective.clone(), lease.clone());
             computer::gate(
                 Arc::get_mut(&mut server).ok_or_else(|| io::Error::other("shared server"))?,
                 &terminal,
@@ -578,7 +586,10 @@ pub(crate) fn serve_device(
             loop {
                 sleep(Duration::from_millis(850)).await;
                 if device_access::writable(&group, &principal) != Some(local)
-                    || remote.check(&principal, &trace).await? != permit
+                    || remote
+                        .check(&principal, &trace, group.providers.enabled())
+                        .await?
+                        != permit
                 {
                     return Err(io::Error::other("computer permissions changed"));
                 }

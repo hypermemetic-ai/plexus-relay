@@ -68,6 +68,7 @@ pub async fn run() -> io::Result<()> {
             let denied = || plexus::fail("forbidden", "invalid test request", ());
             let v: Value = serde_json::from_str(raw.get()).map_err(|_| denied())?;
             let permit = Permit {
+                provider_peers: Default::default(),
                 group: format!("check/{name}"),
                 host: pin.into(),
                 user: owner.into(),
