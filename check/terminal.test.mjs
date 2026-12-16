@@ -202,6 +202,12 @@ test("unlisted program and folder never start, a watch-only device cannot type, 
   {timeout:100000}, async t => {
     const m = await machine(t);
     await m.connect();
+    // This device has both terminal grants. A retired method must still fail
+    // before it creates a session or passes any input to the child.
+    const retired = (method, params) => m.page.evaluate(([method,params]) =>
+      session.signaling.call(method,params).then(() => "answered", error => error.code),
+      [method,params]);
+    assert.equal(await retired("locus.start", {kind:"demo",cwd:m.cwd}), "forbidden");
     const outside = join(m.dir,"outside");
     await mkdir(outside);
     await symlink(outside, join(m.cwd,"other"));
@@ -215,6 +221,7 @@ test("unlisted program and folder never start, a watch-only device cannot type, 
     const id = await m.page.evaluate(async cwd => (await terms.start("demo",cwd)).id,m.cwd);
     const terminal = openTerminal(t, m, "join",id);
     await terminal.sees("standin ready");
+    assert.equal(await retired("locus.write", {id,keys:btoa("forbidden-alias\n")}), "forbidden");
     await m.page.evaluate(async () => {
       window.id = (await terms.sessions())[0].id;
       window.frames = terms.follow(id)[Symbol.asyncIterator]();
