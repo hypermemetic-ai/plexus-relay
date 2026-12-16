@@ -277,6 +277,9 @@ export async function openLocal(
       choices: access && typeof access === "object" && "choices" in access ? access.choices : undefined,
       echo: new EchoClient(connection),
       signaling: connection,
+      // Fresh rights are required before opening protected history and
+      // when an already-open view regains focus or handles a request.
+      readAccess: () => connection.call("computer.access", {}),
       signal: abort.signal,
       async routes(): Promise<RTCConfiguration> {
         const { TurnClient } = await import("./turn.plexus.ts");

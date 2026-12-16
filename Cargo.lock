@@ -3117,11 +3117,14 @@ dependencies = [
 name = "plexus-dispatch"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "futures",
  "httparse",
  "libc",
  "plexus-rpc",
  "portable-pty",
+ "ring",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

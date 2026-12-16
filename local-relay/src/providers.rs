@@ -825,6 +825,11 @@ impl Provisioning {
                 }
                 ("claude", ProviderAccess::PortableKey) => "ANTHROPIC_API_KEY",
                 ("claude", ProviderAccess::Delegated) => "ANTHROPIC_AUTH_TOKEN",
+                // Only the exact approved program/project/model receives
+                // this binding. Never inherit a native harness sign-in.
+                ("jsonl", ProviderAccess::PortableKey | ProviderAccess::Delegated) => {
+                    "DISPATCH_PROVIDER_TOKEN"
+                }
                 _ => return Err(ProviderError::Refused),
             };
             let value = std::str::from_utf8(&secret).map_err(|_| ProviderError::Refused)?;
