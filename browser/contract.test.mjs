@@ -88,12 +88,18 @@ test("Dispatch binds once, streams typed events, cancels, and never repeats a wr
       if (method === "dispatch._hash") return DispatchClient.interface;
       if (method === "dispatch.catalog") {
         assert.deepEqual(params, {kind:"codex",cwd:"/project"});
-        return {models:[{id:"test",label:"Test",efforts:["high"]}],efforts:[],modes:["plan"],
+        return {attachments:true,models:[{id:"test",label:"Test",provider:"studio",profile:"p",access:"portable_key",availability:"ready",source:"machine",selection:"opaque",efforts:["high"]}],efforts:[],modes:["plan"],
           commands:[{name:"$check",description:"Check tests",kind:"skill"}]};
       }
       if (method === "dispatch.start") {
-        assert.deepEqual(params.options,{model:"test",effort:"high",mode:"plan"});
+        assert.deepEqual(params.options,{selection:"opaque",model:"test",effort:"high",mode:"plan"});
         return {id:"x", kind:params.kind, started:1, options:params.options};
+      }
+      if (method === "dispatch.messages") {
+        assert.deepEqual(params, {id:"x",started:1,before:undefined,limit:30});
+        return {cursor:7,previous:7,truncated:false,messages:[
+          {session:"x",agent:"codex",time:1,offset:7,response:{message:{text:"previous reply"}}}
+        ]};
       }
       if (method === "dispatch.write") throw new Error("ack lost");
       if (method === "dispatch.send") {
@@ -120,11 +126,17 @@ test("Dispatch binds once, streams typed events, cancels, and never repeats a wr
   }, {canWrite:true});
   const catalog = await terms.catalog("codex", "/project");
   assert.equal(catalog.commands[0].name, "$check");
-  const options = {model:catalog.models[0].id, effort:catalog.models[0].efforts[0], mode:catalog.modes[0]};
+  assert.equal(catalog.models[0].access,"portable-key");
+  assert.equal(catalog.models[0].provider,"studio");
+  assert.equal(catalog.attachments,true);
+  const options = {selection:catalog.models[0].selection, model:catalog.models[0].id, effort:catalog.models[0].efforts[0], mode:catalog.modes[0]};
   const session = await terms.start("codex", "/project", undefined, undefined, undefined, options);
   assert.equal(session.started, 1n);
   assert.deepEqual(session.options,options);
-  const stream = terms.events(session.id, 7n)[Symbol.asyncIterator]();
+  const page = await terms.messages(session.id, session.started, undefined, 30);
+  assert.equal(page.previous,7n);
+  assert.equal(page.messages[0].response.val.text,"previous reply");
+  const stream = terms.events(session.id, page.cursor)[Symbol.asyncIterator]();
   const {value} = await stream.next();
   assert.equal(value.offset, 8n);
   assert.equal(value.turn, "t");
@@ -144,7 +156,7 @@ test("Dispatch binds once, streams typed events, cancels, and never repeats a wr
   await assert.rejects(terms.write(session.id, new Uint8Array([13])), /ack lost/);
   await assert.rejects(terms.send(session.id,{tag:"prompt",val:"line one\n  line two"}),/send ack lost/);
   await terms.send(session.id,{tag:"interrupt"});
-  assert.deepEqual(calls, ["dispatch._hash", "dispatch.catalog", "dispatch.start", "dispatch.events", "dispatch.write",
+  assert.deepEqual(calls, ["dispatch._hash", "dispatch.catalog", "dispatch.start", "dispatch.messages", "dispatch.events", "dispatch.write",
     "dispatch.send","dispatch.send"]);
 });
 
