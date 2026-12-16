@@ -538,7 +538,10 @@ pub(crate) fn serve_device(
         // Subscribe before sampling either side. A local withdrawal during
         // negotiation cannot be lost to a quick restoration between renewals.
         let local_grant = group.local_lease(&principal);
-        let permit = remote.check(&principal).await?;
+        let mut label = [0; 16];
+        getrandom::fill(&mut label).map_err(|_| io::Error::other("random source"))?;
+        let trace = hex::encode(label);
+        let permit = remote.check(&principal, &trace).await?;
         let local = device_access::writable(&group, &principal)
             .ok_or_else(|| io::Error::other("no local admission"))?;
         let mut effective = permit.clone();
@@ -562,6 +565,7 @@ pub(crate) fn serve_device(
                 "paired".into(),
                 session,
                 lease,
+                Some((trace.clone(), remote.reporter())),
             );
             tokio::select! {
                 r=pump=>r,
@@ -572,7 +576,7 @@ pub(crate) fn serve_device(
             loop {
                 sleep(Duration::from_millis(850)).await;
                 if device_access::writable(&group, &principal) != Some(local)
-                    || remote.check(&principal).await? != permit
+                    || remote.check(&principal, &trace).await? != permit
                 {
                     return Err(io::Error::other("computer permissions changed"));
                 }

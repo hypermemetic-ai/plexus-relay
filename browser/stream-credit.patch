@@ -28,13 +28,13 @@
 +type Sink = { item(body: Json, bytes: number): void; end(): void; fail(f: Wire): void };
  type Send = (kind: number, body?: Json, raw?: boolean) => void;
  type Sender = { grant(n: number): void; stop(): void };
-@@ -387,5 +389,5 @@
-         if (n > 0) call.acknowledgeBytes = undefined;
-         call.input?.grant(n);
--      } else if (kind === Kind.item) call.sink.item(c.body(bytes));
-+      } else if (kind === Kind.item) call.sink.item(c.body(bytes), bytes.length);
-       else if (kind === Kind.end) {
-         this.calls.delete(c.call);
+@@ -386,5 +388,5 @@
+       } else if (kind === Kind.item) {
+         const value = c.body(bytes);
+-        if (value != null) return call.sink.item(value);
++        if (value != null) return call.sink.item(value, bytes.length);
+         const id = c.call;
+         this.calls.delete(id);
 @@ -493,12 +495,14 @@
        [Symbol.asyncIterator]() {
          const ready: Json[] = [];
@@ -47,7 +47,7 @@
 +          item: (b, bytes) => { largest = Math.max(largest, bytes); ready.push(b); poke(); },
            end: () => { done = true; poke(); },
            fail: (f) => { if (signal?.aborted) ready.length = 0; failed = failedFrom(f, failure); done = true; poke(); },
-         }, input, signal, format, traceparent);
+         }, input, signal, format);
 -        if (!done) self.send(id, Kind.credit, WINDOW - 1);   // the open itself carries credit for one
 +        if (!window && !done) self.send(id, Kind.credit, WINDOW - 1);   // the open itself carries credit for one
          let taken = 0;

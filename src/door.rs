@@ -100,6 +100,7 @@ mod listener {
         store: RelayStore,
         me: Arc<Identity>,
         gate: Option<Arc<Gate>>,
+        audit: Option<Arc<Gate>>,
     }
 
     impl Door {
@@ -108,6 +109,7 @@ mod listener {
                 store,
                 me: Arc::new(me),
                 gate: None,
+                audit: None,
             }
         }
 
@@ -121,6 +123,19 @@ mod listener {
             + 'static,
         ) -> Self {
             self.gate = Some(Arc::new(gate));
+            self
+        }
+
+        /// Receive metadata through the same pinned connection as the permit.
+        /// This method is never on the public application socket.
+        pub fn with_audit(
+            mut self,
+            sink: impl Fn(&str, i64, &str, &str, &plexus::Raw) -> Result<plexus::Raw, plexus::Failure>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            self.audit = Some(Arc::new(sink));
             self
         }
 
@@ -198,6 +213,15 @@ mod listener {
                 let name = admission.destination.clone();
                 server.method("computer.permit", move |params| {
                     let r = gate(&pin, id, &user, &name, &params);
+                    async move { r }
+                });
+            }
+            if let Some(sink) = self.audit.clone() {
+                let pin = key.clone();
+                let user = admission.user.clone();
+                let name = admission.destination.clone();
+                server.method("computer.audit", move |params| {
+                    let r = sink(&pin, id, &user, &name, &params);
                     async move { r }
                 });
             }

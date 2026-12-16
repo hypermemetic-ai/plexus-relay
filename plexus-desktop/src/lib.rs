@@ -254,22 +254,26 @@ impl Shares {
         });
         true
     }
-    fn read(&self, kind: &str, take: bool) -> Option<String> {
+    fn read(&self, kind: &str, take: bool) -> Result<Option<String>, transfer::TransferError> {
+        use transfer::TransferError::Unavailable;
         let index = match kind {
             "clipboard" => 0,
             "file" => 1,
-            _ => return None,
+            _ => return Err(Unavailable),
         };
-        let mut items = self.0.lock().ok()?;
+        let mut items = self.0.lock().map_err(|_| Unavailable)?;
         let entry = &mut items[index];
-        if entry.as_ref()?.0 <= tokio::time::Instant::now() {
+        if entry
+            .as_ref()
+            .is_none_or(|e| e.0 <= tokio::time::Instant::now())
+        {
             *entry = None;
-            return None;
+            return Ok(None);
         }
         if take {
-            Some(entry.take()?.1)
+            Ok(entry.take().map(|e| e.1))
         } else {
-            Some(String::new())
+            Ok(Some(String::new()))
         }
     }
 }
@@ -277,6 +281,10 @@ impl Shares {
 #[plexus::activation]
 pub mod transfer {
     use super::*;
+    pub enum TransferError {
+        /// The requested transfer is unavailable or unauthorized.
+        Unavailable,
+    }
     pub struct Transfer {
         context: Option<Context>,
     }
@@ -284,28 +292,31 @@ pub mod transfer {
         pub(crate) fn new(context: Option<Context>) -> Self {
             Self { context }
         }
-        pub fn available(&self) -> Vec<String> {
-            ["clipboard", "file"]
-                .into_iter()
-                .filter(|kind| self.read(kind, false).is_some())
-                .map(String::from)
-                .collect()
+        pub fn available(&self) -> Result<Vec<String>, TransferError> {
+            let mut items = Vec::new();
+            for kind in ["clipboard", "file"] {
+                if self.read(kind, false)?.is_some() {
+                    items.push(String::from(kind));
+                }
+            }
+            Ok(items)
         }
-        pub fn receive(&self, kind: String) -> Option<String> {
-            self.read(&kind, true)
+        pub fn receive(&self, kind: String) -> Result<String, TransferError> {
+            self.read(&kind, true)?.ok_or(TransferError::Unavailable)
         }
     }
     impl Transfer {
-        fn read(&self, kind: &str, take: bool) -> Option<String> {
-            let ctx = self.context.as_ref()?;
+        fn read(&self, kind: &str, take: bool) -> Result<Option<String>, TransferError> {
+            use TransferError::Unavailable;
+            let ctx = self.context.as_ref().ok_or(Unavailable)?;
             let held = ctx.policy.grant.borrow();
-            let grant = held.as_ref()?;
-            let writable = (ctx.writable)()?;
+            let grant = held.as_ref().ok_or(Unavailable)?;
+            let writable = (ctx.writable)().ok_or(Unavailable)?;
             if (grant.control && !writable)
                 || !grant.permits(&ctx.principal, false)
                 || !matches!(ctx.closed.has_changed(), Ok(false))
             {
-                return None;
+                return Err(Unavailable);
             }
             grant.shares.read(kind, take)
         }
@@ -642,6 +653,10 @@ pub mod desktop {
     }
 
     pub enum DesktopError {
+        /// No newer revision arrived before the deadline.
+        Timeout,
+        /// No retained frame at that time.
+        NoFrame,
         Denied,
         InvalidOffer,
         InvalidInput,
@@ -784,20 +799,20 @@ pub mod desktop {
             .await
         }
         /// Wait up to 30 seconds for a newer visual revision.
-        pub async fn wait_for_change(&self, after: u64) -> Result<Option<Change>, DesktopError> {
+        pub async fn wait_for_change(&self, after: u64) -> Result<Change, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
             let mut sub = ctx.policy.hub.subscribe(ctx, "changes")?;
             tokio::time::timeout(Duration::from_secs(30), async move {
                 while let Some(frame) = sub.next().await {
                     let change = frame.change();
                     if change.revision > after {
-                        return Ok(Some(change));
+                        return Ok(change);
                     }
                 }
                 Err(DesktopError::Denied)
             })
             .await
-            .unwrap_or(Ok(None))
+            .map_err(|_| DesktopError::Timeout)?
         }
 
         /// Crop source pixels before scaling. Up to 400000 pixels per request.
@@ -845,9 +860,12 @@ pub mod desktop {
         }
 
         /// Latest retained sample at least ago_ms old, scoped to this grant.
-        pub fn recall(&self, ago_ms: u32) -> Result<Option<Frame>, DesktopError> {
+        pub fn recall(&self, ago_ms: u32) -> Result<Frame, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            ctx.policy.hub.recall(ctx, ago_ms)
+            ctx.policy
+                .hub
+                .recall(ctx, ago_ms)?
+                .ok_or(DesktopError::NoFrame)
         }
 
         /// The node identifies the caller from the sealed channel alone.
@@ -1087,6 +1105,7 @@ mod tests {
                 .unwrap()
                 .shares
                 .read("clipboard", false)
+                .unwrap()
                 .is_none()
         );
         ada.revoke().unwrap();
@@ -1137,12 +1156,12 @@ mod tests {
         let shares = Shares::default();
         assert!(!shares.give("clipboard", "/w==".into()));
         assert!(shares.give("file", "/w==".into()));
-        assert!(shares.read("clipboard", true).is_none());
+        assert!(shares.read("clipboard", true).unwrap().is_none());
         assert!(shares.give("clipboard", "YWJj".into()));
-        assert_eq!(shares.read("file", true).as_deref(), Some("/w=="));
-        assert!(shares.read("file", true).is_none());
+        assert_eq!(shares.read("file", true).unwrap().as_deref(), Some("/w=="));
+        assert!(shares.read("file", true).unwrap().is_none());
         shares.0.lock().unwrap()[0].as_mut().unwrap().0 = tokio::time::Instant::now();
-        assert!(shares.read("clipboard", true).is_none());
+        assert!(shares.read("clipboard", true).unwrap().is_none());
     }
 
     #[test]

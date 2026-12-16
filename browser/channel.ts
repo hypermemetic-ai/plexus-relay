@@ -272,6 +272,7 @@ export async function openLocal(
     clearTimeout(timer);
     monitor = setTimeout(checkConnection, 2000);
     return {
+      trace: access && typeof access === "object" && "trace" in access && typeof access.trace === "string" ? access.trace : undefined,
       canWrite: !!access && typeof access === "object" && "canWrite" in access && access.canWrite === true,
       choices: access && typeof access === "object" && "choices" in access ? access.choices : undefined,
       echo: new EchoClient(connection),
