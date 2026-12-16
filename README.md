@@ -24,6 +24,14 @@ from that page's cursor. Pass the last applied offset to reconnect. Use
 `dispatch.watch` for terminal output and `dispatch.write` for individual
 terminal keys.
 
+The machine-key owner listener can read native harness history. An App2
+connection also needs a current signed ownership decision and both terminal
+permissions. The private access response advertises this as `canReadHistory`.
+App2 calls `dispatch.history` on the selected computer, then
+`dispatch.conversation` with a reference from that list. These methods
+return saved user and assistant messages without sending a prompt or
+launching a process. Shared terminal access alone excludes these calls.
+
 The owner CLI checks the Dispatch interface hash at connection time.
 Paired browsers use the Echo handshake and bind the generated terminal
 client at `dispatch._hash`. The browser build exports the paired activation

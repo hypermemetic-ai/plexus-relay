@@ -295,6 +295,36 @@ async fn assert_dispatch_only(server: std::sync::Arc<plexus::Server>, hello: &st
     conn
 }
 
+async fn private_channel(
+    host: &Locus,
+    dir: &Path,
+    permit: Permit,
+    workload: &str,
+) -> (Connection, tokio::sync::watch::Sender<()>) {
+    let (client, wire) = plexus::pair();
+    let wire = wire.with_private_mls(&permit.browser, &permit.host, &permit.group, workload, "s");
+    let caller = plexus::Caller::new(permit.browser.clone());
+    let (lifetime, closed) = tokio::sync::watch::channel(());
+    let server = computer::server(
+        permit,
+        workload.into(),
+        "s".into(),
+        plexus::PeerLease::until(std::future::pending()),
+        computer::Services {
+            terminal: host.shared_terminal(),
+            profiles: Default::default(),
+            desktop: plexus_desktop::Policy::new(dir),
+        },
+        closed,
+        None,
+    );
+    tokio::spawn(server.serve_as(wire, caller));
+    let (conn, drive) = Connection::new(client, Some(plexus_locus::echo::HASH));
+    tokio::spawn(drive);
+    conn.ready().await.unwrap();
+    (conn, lifetime)
+}
+
 #[tokio::test]
 async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -323,6 +353,7 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
     // Exercise the real method gate with the route metadata of each private channel.
     for workload in ["paired", "terminal.read"] {
         let permit = Permit {
+            harness_history: false,
             provider_peers: Default::default(),
             group: "studio".into(),
             user: "person".into(),
@@ -332,28 +363,7 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
             revision: 0,
             operations: ["terminal.read".to_owned()].into(),
         };
-        let (client, wire) = plexus::pair();
-        let wire =
-            wire.with_private_mls(&permit.browser, &permit.host, &permit.group, workload, "s");
-        let caller = plexus::Caller::new(permit.browser.clone());
-        let (_lifetime, closed) = tokio::sync::watch::channel(());
-        let server = computer::server(
-            permit,
-            workload.into(),
-            "s".into(),
-            plexus::PeerLease::until(std::future::pending()),
-            computer::Services {
-                terminal: host.shared_terminal(),
-                profiles: Default::default(),
-                desktop: plexus_desktop::Policy::new(dir.path()),
-            },
-            closed,
-            None,
-        );
-        tokio::spawn(server.serve_as(wire, caller));
-        let (reader, drive) = Connection::new(client, Some(plexus_locus::echo::HASH));
-        tokio::spawn(drive);
-        reader.ready().await.unwrap();
+        let (reader, _lifetime) = private_channel(&host, dir.path(), permit, workload).await;
         assert_eq!(
             read(&reader, "computer.access").await,
             json!({"canWrite":false})
@@ -415,4 +425,143 @@ async fn cli_requires_dispatch_at_the_owner_handshake() {
         message.contains(Dispatch::HASH) && message.contains("unrelated"),
         "{message}"
     );
+}
+
+const HISTORY_ID: &str = "77777777-4444-4444-aaaa-222222222222";
+
+// Both harness profiles resolve under the fixture, never the process environment.
+fn history_host(dir: &Path) -> Locus {
+    let root = dir.join(".claude/projects/demo");
+    fs::create_dir_all(&root).unwrap();
+    for path in [".claude", ".claude/projects", ".claude/projects/demo"] {
+        fs::set_permissions(dir.join(path), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let prompt = json!({"sessionId":HISTORY_ID, "type":"user", "message":{"role":"user","content":"Review demo"}});
+    let file = root.join(format!("{HISTORY_ID}.jsonl"));
+    fs::write(&file, format!("{prompt}\n")).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        dir.join("locus.json"),
+        json!({"env":{"HOME":dir}}).to_string(),
+    )
+    .unwrap();
+    let machine = Identity::generate().unwrap();
+    let relay = Identity::generate().unwrap();
+    Locus::open(dir, &machine, relay.principal(), "person", "work").unwrap()
+}
+
+#[tokio::test]
+async fn machine_owner_history_does_not_enable_the_shared_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = history_host(dir.path());
+    let owner = assert_dispatch_only(host.owner_server(), Dispatch::HASH).await;
+    let client = Dispatch::client(owner);
+    let page = client.history(None, None, 10).await.unwrap();
+    assert_eq!(page.sessions.len(), 1);
+    let saved = &page.sessions[0];
+    assert_eq!(saved.agent, "claude");
+    assert_eq!(saved.title, "Review demo");
+    let thread = client
+        .conversation(saved.reference.clone(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(thread.messages.len(), 1);
+    assert_eq!(thread.messages[0].session, saved.reference);
+
+    // Sharing the registry and even knowing the opaque reference confers
+    // no access on the plain paired server.
+    let paired = assert_dispatch_only(
+        plexus_locus::paired_server(host.shared_terminal()),
+        plexus_locus::echo::HASH,
+    )
+    .await;
+    for (method, args) in [
+        ("dispatch.history", json!({"limit":10})),
+        (
+            "dispatch.conversation",
+            json!({"reference":saved.reference,"limit":10}),
+        ),
+    ] {
+        let error = paired.call(method, args).await.unwrap_err();
+        assert_eq!(error.code(), Some("refused"), "{method}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn private_history_stays_on_the_signed_owners_terminal_channel() {
+    use ed25519_dalek::SigningKey;
+    use plexus_permissions::computer::Delegation;
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = history_host(dir.path());
+    let issuer = SigningKey::from_bytes(&[71; 32]);
+    let key = format!("key:{}", hex::encode(issuer.verifying_key().as_bytes()));
+    let mut known = String::new();
+    for (workload, owner, write, allowed) in [
+        ("paired", true, true, true),
+        ("terminal.read", true, true, true),
+        ("paired", false, true, false),
+        ("terminal.read", false, true, false),
+        ("paired", true, false, false),
+        ("terminal.read", false, false, false),
+        ("desktop.view", true, true, false),
+    ] {
+        let mut permit = Permit {
+            harness_history: owner,
+            provider_peers: Default::default(),
+            group: "studio".into(),
+            user: "person".into(),
+            browser: "key:browser".into(),
+            host: "machine".into(),
+            generation: "current".into(),
+            revision: 0,
+            operations: ["terminal.read".into(), "desktop.view".into()].into(),
+        };
+        if write {
+            permit.operations.insert("terminal.write".into());
+        }
+        let nonce = "ae".repeat(32);
+        let signed = Delegation::issue(&issuer, permit, nonce.clone()).unwrap();
+        let permit = signed
+            .check(&key, nonce, "machine", "person", "key:browser")
+            .unwrap();
+        let (conn, _lifetime) = private_channel(&host, dir.path(), permit, workload).await;
+        let access = read(&conn, "computer.access").await;
+        assert_eq!(access["canWrite"], write && workload != "desktop.view");
+        assert_eq!(
+            access.get("canReadHistory"),
+            allowed.then_some(&json!(true))
+        );
+        let list = json!({"agent":"claude","limit":10});
+        if allowed {
+            let raw = conn.call("dispatch.history", list).await.unwrap();
+            let page: Value = serde_json::from_str(raw.get()).unwrap();
+            assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
+            let session = &page["sessions"][0];
+            assert_eq!(session["title"], "Review demo");
+            assert!(!raw.get().contains(HISTORY_ID));
+            known = session["reference"].as_str().unwrap().into();
+            let args = json!({"reference":known,"limit":10});
+            let raw = conn.call("dispatch.conversation", args).await.unwrap();
+            let thread: Value = serde_json::from_str(raw.get()).unwrap();
+            assert_eq!(
+                thread["messages"][0]["response"]["user.message"]["text"],
+                "Review demo"
+            );
+            assert_eq!(thread["messages"][0]["session"], known);
+        } else {
+            // A previously learned reference never authorizes a new channel.
+            assert!(!known.is_empty());
+            for (method, args) in [
+                ("dispatch.history", list),
+                (
+                    "dispatch.conversation",
+                    json!({"reference":known,"limit":10}),
+                ),
+            ] {
+                let error = conn.call(method, args).await.unwrap_err();
+                assert_eq!(error.code(), Some("forbidden"), "{workload} {method}");
+            }
+        }
+    }
 }

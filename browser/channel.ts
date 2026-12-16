@@ -299,6 +299,7 @@ export async function openLocal(
         const { DesktopClient } = await import("./desktop.plexus.ts");
         return new DesktopClient(connection).bind();
       },
+      canReadHistory: !!access && typeof access === "object" && "canReadHistory" in access && access.canReadHistory === true,
       canProvision: !!access && typeof access === "object" && "canProvision" in access && access.canProvision === true,
       provisioning: () => bindProvisioning(connection, access),
       terminals: () => bindTerminals(connection, access),

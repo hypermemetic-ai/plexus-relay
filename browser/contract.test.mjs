@@ -248,3 +248,72 @@ test("provider management binds separately and relays an opaque, typed envelope 
   assert.equal(active.expires,120n);
   assert.equal((await api.withdraw(link.id,request)).rotation,true);
 });
+
+test("generated Dispatch pages saved harness sessions and messages over a Plexus channel", async () => {
+  const {Codec, Connection, Server, pair} = await import("./dist/plexus-rt.js");
+  const {DispatchClient, serveDispatch} = await import("./dist/dispatch.plexus.js");
+  const {bindTerminals} = await import("./dist/terminals.js");
+  const [browser,host] = pair(), codec = await Codec.load();
+  const connection = new Connection(browser,codec), server = new Server(host,codec);
+  const calls = [], reference = "history-0123456789abcdef", next = "history-0000000000000001";
+  const session = {agent:"codex",reference,title:"A saved conversation",project:"Demo",updated:1797000000123n,archived:true};
+  const item = {session:reference,agent:"codex",time:session.updated};
+  serveDispatch({
+    async history(agent,after,limit) {
+      calls.push(["history",agent,after,limit]);
+      return after ? {sessions:[],unavailable:[],truncated:false} :
+        {sessions:[session],next,unavailable:["claude"],truncated:true};
+    },
+    async conversation(ref,before,limit) {
+      calls.push(["conversation",ref,before,limit]);
+      if (ref!==reference) throw {payload:{tag:"not-found",val:"Conversation unavailable"}};
+      const reply = {tag:"message",val:{text:"Ready"}};
+      const prompt = {tag:"user-message",val:{text:"Check this"}};
+      return {cursor:500n,previous:before ? undefined : 208n,truncated:false,
+        messages:[{...item,offset:before ? 14n : 208n,response:before ? prompt : reply}]};
+    },
+  },server);
+  server.hello(DispatchClient.interface);
+  const terms = await bindTerminals(connection,{canWrite:true,canReadHistory:true});
+  const first = await terms.history(undefined,undefined,1);
+  assert.deepEqual(first,{sessions:[session],next,unavailable:["claude"],truncated:true});
+  assert.equal((await terms.history("codex",first.next,10)).next,undefined);
+  const page = await terms.conversation(first.sessions[0].reference,undefined,1);
+  assert.equal(page.cursor,500n);
+  assert.equal(page.previous,208n);
+  assert.equal(page.messages[0].session,reference);
+  assert.equal(page.messages[0].time,session.updated);
+  assert.deepEqual(page.messages[0].response,{tag:"message",val:{text:"Ready"}});
+  const earlier = await terms.conversation(reference,page.previous,1);
+  assert.equal(earlier.previous,undefined);
+  assert.equal(earlier.messages[0].offset,14n);
+  assert.equal(earlier.messages[0].response.tag,"user-message");
+  assert.equal(earlier.messages[0].response.val.text,"Check this");
+  await assert.rejects(terms.conversation("expired",undefined,1),{code:"not-found",
+    payload:{tag:"not-found",val:"Conversation unavailable"}});
+  assert.deepEqual(calls,[
+    ["history",undefined,undefined,1],["history","codex",next,10],
+    ["conversation",reference,undefined,1],["conversation",reference,208n,1],
+    ["conversation","expired",undefined,1],
+  ]);
+});
+
+test("a host history denial never falls back to live sessions or another method", async () => {
+  const {DispatchClient} = await import("./dist/dispatch.plexus.js");
+  const {bindTerminals} = await import("./dist/terminals.js");
+  for (const access of [{canWrite:false},{canWrite:true},{canWrite:true,canReadHistory:true}]) {
+    const calls = [];
+    const terms = await bindTerminals({async call(method,params) {
+      calls.push([method,params]);
+      if (method==="dispatch._hash") return DispatchClient.interface;
+      throw Object.assign(new Error("Access denied"),{code:"forbidden"});
+    }},access);
+    await assert.rejects(terms.history("claude","next",12),{code:"forbidden"});
+    await assert.rejects(terms.conversation("known",41n,20),{code:"forbidden"});
+    assert.deepEqual(calls,[
+      ["dispatch._hash",{}],
+      ["dispatch.history",{agent:"claude",after:"next",limit:12}],
+      ["dispatch.conversation",{reference:"known",before:41,limit:20}],
+    ]);
+  }
+});

@@ -22,6 +22,7 @@ fn permit(source: bool) -> Permit {
         generation: registration.into(),
         revision: 10,
         operations: ["terminal.read".into(), "terminal.write".into()].into(),
+        harness_history: false,
         provider_peers: [(peer.into(), peer_gen.into())].into(),
     }
 }

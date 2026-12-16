@@ -389,7 +389,9 @@ impl Locus {
             &mut server,
             "devices",
         );
-        mount_dispatch(&mut server, self.terminal.clone());
+        // terminal_cli::listen pins the local machine principal. Keep this
+        // opt-in on the owner listener, outside the shared terminal handle.
+        mount_dispatch(&mut server, self.terminal.with_harness_history(true));
         server.hello(Dispatch::HASH);
         Arc::new(server)
     }
@@ -525,7 +527,9 @@ pub(crate) fn serve_device(
     let terminal = terminal.clone();
     let provision = group.providers.session();
     let server = echo_activation::session_server(
-        terminal.with_write_access(move || writer.can_write()),
+        terminal
+            .with_write_access(move || writer.can_write())
+            .with_harness_history(remote.is_some()),
         provision.clone(),
         Some(context),
         |server| {

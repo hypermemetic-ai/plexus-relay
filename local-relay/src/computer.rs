@@ -68,6 +68,9 @@ fn access(permit: &Permit, workload: &str, terminal: &Dispatch) -> serde_json::V
         && permit.operations.contains("terminal.read")
         && permit.operations.contains("terminal.write");
     let mut reply = json!({"canWrite":write});
+    if write && permit.harness_history {
+        reply["canReadHistory"] = json!(true);
+    }
     if write && !permit.provider_peers.is_empty() {
         reply["canProvision"] = json!(true);
     }
@@ -142,7 +145,9 @@ pub fn server(
     }
     providers.admit(permit.clone(), lease.clone());
     crate::echo_activation::session_server(
-        terminal.with_write_access(move || write),
+        terminal
+            .with_write_access(move || write)
+            .with_harness_history(permit.harness_history),
         providers,
         ctx,
         |s| gate(s, &terminal, permit, workload, session, lease, reporter),
@@ -157,6 +162,7 @@ mod tests {
     fn launch_choices_are_visible_only_on_a_writable_terminal_channel() {
         let terminal = Dispatch::default();
         let mut permit = Permit {
+            harness_history: false,
             provider_peers: Default::default(),
             group: "studio".into(),
             user: "ada".into(),
