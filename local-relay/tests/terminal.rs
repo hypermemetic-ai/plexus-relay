@@ -372,6 +372,7 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
         for (method, args) in [
             ("dispatch.catalog", json!({"kind":"check","cwd":dir.path()})),
             ("dispatch.start", json!({"kind":"check","cwd":dir.path()})),
+            ("dispatch.send", json!({"id":session.id,"action":{"prompt":"hello"}})),
             ("dispatch.write", json!({"id":session.id,"keys":"eA=="})),
             ("locus.sessions", json!({})),
             ("locus._hash", json!({})),

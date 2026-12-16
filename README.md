@@ -16,13 +16,19 @@ Install the locus on the computer. The `plexus-locus` package builds `locus` and
 Build beside the `agent-terminal` checkout, which provides the `plexus-dispatch` crate.
 Locus mounts Dispatch on the owner, paired and group connections. They share
 a session registry. Each connection retains its own access checks.
-Call `dispatch.start` to open a session, `dispatch.write` to send input and
-`dispatch.events` to follow the structured response. Use `dispatch.watch`
-for terminal output.
+Writers call `dispatch.catalog` with a listed program and folder, then
+`dispatch.start` with optional model, effort and mode choices. Use
+`dispatch.send` for a prompt or interrupt. Follow `dispatch.events` for
+typed replies and pass the last applied offset to reconnect. Use
+`dispatch.watch` for terminal output and `dispatch.write` for individual
+terminal keys.
 
 The owner CLI checks the Dispatch interface hash at connection time.
 Paired browsers use the Echo handshake and bind the generated terminal
-client at `dispatch._hash`. Upgrade the daemon and clients together.
+client at `dispatch._hash`. The browser build exports the paired activation
+IR with `echo-ir` and runs `plexus-gen ts` to generate `DispatchClient`.
+`Terminals` extends it with terminal follow and reconnect behavior.
+Upgrade the daemon and clients together.
 
 [plexus-desktop](plexus-desktop/README.md) owns desktop sessions, TURN settings and transfer permissions. The locus supplies the authenticated device and its current access.
 

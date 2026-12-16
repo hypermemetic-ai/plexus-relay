@@ -96,6 +96,11 @@ test("Dispatch binds once, streams typed events, cancels, and never repeats a wr
         return {id:"x", kind:params.kind, started:1, options:params.options};
       }
       if (method === "dispatch.write") throw new Error("ack lost");
+      if (method === "dispatch.send") {
+        if (params.action === "interrupt") return {};
+        assert.deepEqual(params,{id:"x",action:{prompt:"line one\n  line two"}});
+        throw new Error("send ack lost");
+      }
       assert.fail(method);
     },
     async *stream(method, params) {
@@ -137,7 +142,10 @@ test("Dispatch binds once, streams typed events, cancels, and never repeats a wr
   await stream.return();
   assert.ok(cancelled);
   await assert.rejects(terms.write(session.id, new Uint8Array([13])), /ack lost/);
-  assert.deepEqual(calls, ["dispatch._hash", "dispatch.catalog", "dispatch.start", "dispatch.events", "dispatch.write"]);
+  await assert.rejects(terms.send(session.id,{tag:"prompt",val:"line one\n  line two"}),/send ack lost/);
+  await terms.send(session.id,{tag:"interrupt"});
+  assert.deepEqual(calls, ["dispatch._hash", "dispatch.catalog", "dispatch.start", "dispatch.events", "dispatch.write",
+    "dispatch.send","dispatch.send"]);
 });
 
 test("Dispatch exposes all shared agent responses with distinct provider extensions", async () => {
