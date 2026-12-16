@@ -63,10 +63,14 @@ impl Remote {
     }
 }
 
-fn access(permit: &Permit, workload: &str, terminal: &Dispatch) -> serde_json::Value {
-    let write = matches!(workload, "paired" | "terminal.read")
+fn terminal_writer(permit: &Permit, workload: &str) -> bool {
+    matches!(workload, "paired" | "terminal.read")
         && permit.operations.contains("terminal.read")
-        && permit.operations.contains("terminal.write");
+        && permit.operations.contains("terminal.write")
+}
+
+fn access(permit: &Permit, workload: &str, terminal: &Dispatch) -> serde_json::Value {
+    let write = terminal_writer(permit, workload);
     let mut reply = json!({"canWrite":write});
     if write && permit.harness_history {
         reply["canReadHistory"] = json!(true);
@@ -125,12 +129,26 @@ pub fn server(
     closed: tokio::sync::watch::Receiver<()>,
     reporter: Option<(String, mpsc::Sender<Receipt>)>,
 ) -> std::sync::Arc<Server> {
+    admitted_server(permit, workload, session, lease, services, closed, reporter).0
+}
+
+/// The recovery handle has the same live grant as this server. Keep it
+/// out of the wire interface and never use a global provider resolver.
+pub fn admitted_server(
+    permit: Permit,
+    workload: String,
+    session: String,
+    lease: plexus::PeerLease,
+    services: Services,
+    closed: tokio::sync::watch::Receiver<()>,
+    reporter: Option<(String, mpsc::Sender<Receipt>)>,
+) -> (std::sync::Arc<Server>, Dispatch) {
     let Services {
         terminal,
         profiles,
         desktop,
     } = services;
-    let write = permit.operations.contains("terminal.write");
+    let write = terminal_writer(&permit, &workload);
     let control = permit.operations.contains("desktop.control");
     let ctx =
         (workload == "desktop.view" && permit.operations.contains("desktop.view")).then(|| {
@@ -144,14 +162,18 @@ pub fn server(
         permit.provider_peers.clear();
     }
     providers.admit(permit.clone(), lease.clone());
-    crate::echo_activation::session_server(
-        terminal
-            .with_write_access(move || write)
-            .with_harness_history(permit.harness_history),
+    let access = lease.clone();
+    let scoped = terminal
+        .with_write_access(move || write && access.live())
+        .with_harness_history(permit.harness_history);
+    let recovery = providers.bind(&scoped);
+    let server = crate::echo_activation::session_server(
+        scoped,
         providers,
         ctx,
         |s| gate(s, &terminal, permit, workload, session, lease, reporter),
-    )
+    );
+    (server, recovery)
 }
 
 #[cfg(test)]

@@ -169,6 +169,17 @@ Upgrade the executable when idle and keep the existing private directory,
 keys and database. A direct owner restarts with `locus resume`. Registered
 group computers restart with the original `locus group` command.
 
+With `remember_agents` enabled, Locus uses the same private directory to
+resume running Codex and Claude sessions when the host restarts. Only one
+host can own that directory. A direct host restores local agents at startup.
+A group-only host waits for an authenticated writer. Managed profiles also
+require current authorization. Dispatch rechecks the project and model
+route before launch. No message is replayed.
+
+Set `"restart_agents": false` alongside `"remember_agents": true` in the
+program list for manual resume only. Stopping an agent explicitly clears
+its restart marker. Older sessions without a marker stay manual.
+
 After the outer channel opens, both sides authenticate the other sender
 against the paired roster. They establish fresh, independent two-party MLS
 groups for input and output before exchanging application frames. Another

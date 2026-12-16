@@ -572,6 +572,17 @@ pub(crate) fn serve_device(
                     .await?;
             let mut server = server;
             provision.admit(effective.clone(), lease.clone());
+            if effective.operations.contains("terminal.read")
+                && effective.operations.contains("terminal.write")
+            {
+                let access = lease.clone();
+                let scope = device.clone();
+                provision
+                    .bind(&terminal)
+                    .with_write_access(move || access.live() && scope.can_write())
+                    .restore_agents()
+                    .await;
+            }
             computer::gate(
                 Arc::get_mut(&mut server).ok_or_else(|| io::Error::other("shared server"))?,
                 &terminal,

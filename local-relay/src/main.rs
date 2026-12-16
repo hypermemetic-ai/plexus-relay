@@ -487,6 +487,7 @@ async fn main() -> io::Result<()> {
     if !url.starts_with("wss://") {
         return Err(usage());
     }
+    let _agents = terminal_cli::own_agents(&dir)?;
     let mut local = Locus::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
     if let Some(control) = paired_desktop {
         local = local.with_paired_desktop(control);
@@ -497,7 +498,7 @@ async fn main() -> io::Result<()> {
     if confirm {
         local = local.confirming();
     }
-    let _terminal = terminal_cli::listen(&dir, &me, local.owner_server()).await?;
+    let _terminal = terminal_cli::listen(&dir, &me, &local).await?;
     if !confirm {
         local.run(url).await;
         return Ok(());

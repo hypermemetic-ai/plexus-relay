@@ -2,7 +2,7 @@
 #[cfg(unix)]
 use futures::StreamExt;
 use plexus::{
-    Connection, PeerInterface, Server,
+    Connection, PeerInterface,
     tls::{Dial, Identity, Listen},
 };
 use plexus_dispatch::Dispatch;
@@ -17,7 +17,6 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 use tokio::time::timeout;
@@ -33,9 +32,17 @@ const LOCK: &str = PORT;
 #[cfg(windows)]
 const LOCK: &str = "locus.lock";
 
-/// Hold the file lock for the daemon's lifetime. A second daemon for the
-/// same destination must never open a different set of terminals.
-pub async fn listen(dir: &Path, me: &Identity, server: Arc<Server>) -> io::Result<File> {
+/// All entry points, including a standalone group host, must agree on
+/// one owner before reading the list of agents that need to be restored.
+pub fn own_agents(dir: &Path) -> io::Result<File> {
+    let mut create = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut create, 0o700);
+    create.recursive(true).create(dir)?;
+    lock(dir.join("group-host.lock"))
+}
+
+fn lock(path: PathBuf) -> io::Result<File> {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     options.mode(0o600);
@@ -44,12 +51,22 @@ pub async fn listen(dir: &Path, me: &Identity, server: Arc<Server>) -> io::Resul
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join(LOCK))?;
+        .open(path)?;
     file.try_lock().map_err(|e| match e {
         TryLockError::WouldBlock => io::Error::other("a local relay already owns this directory"),
         TryLockError::Error(e) => e,
     })?;
-    let addr = Listen::new(me, [me.principal()])?
+    Ok(file)
+}
+
+/// Restore before publishing the port or accepting browser connections.
+/// A second process and a reconnected browser must not run this step.
+pub async fn listen(dir: &Path, me: &Identity, local: &plexus_locus::Locus) -> io::Result<File> {
+    let file = lock(dir.join(LOCK))?;
+    let listener = Listen::new(me, [me.principal()])?;
+    local.shared_terminal().restore_local_agents().await;
+    let server = local.owner_server();
+    let addr = listener
         .spawn(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), server)
         .await?;
     // Windows locks prevent other processes from reading the locked bytes.

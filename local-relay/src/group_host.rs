@@ -300,7 +300,7 @@ impl Host {
                         let _ = stopping.changed().await;
                     }
                 });
-            let server = plexus_locus::computer::server(
+            let (server, terminal) = plexus_locus::computer::admitted_server(
                 permit.clone(),
                 workload.into(),
                 id.into(),
@@ -318,7 +318,13 @@ impl Host {
             );
             let run = server.serve_as(wire, Caller::new(browser));
             let task = tokio::spawn(async move {
-                tokio::select! {_=run=>{},_=lease.revoked()=>{}}
+                // A group policy alone is insufficient. The first live,
+                // signed terminal writer can restore the shared registry.
+                let serve = async {
+                    terminal.restore_agents().await;
+                    run.await
+                };
+                tokio::select! {_=serve=>{},_=lease.revoked()=>{}}
             });
             Some(Rpc {
                 channel,
@@ -434,15 +440,7 @@ pub async fn run(
     dir: &Path,
     issuer: Option<String>,
 ) -> Result<()> {
-    let lease = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("group-host.lock"))?;
-    lease.try_lock().map_err(|err| {
-        anyhow::anyhow!("Cannot lock this computer. Is Locus already running? {err}")
-    })?;
+    let _agents = super::terminal_cli::own_agents(dir)?;
     let seed = std::fs::read(path)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("expected 32 byte seed"))?;
