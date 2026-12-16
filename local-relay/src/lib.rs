@@ -5,6 +5,7 @@
 mod agent_desktop;
 pub mod computer;
 mod device_access;
+mod dispatch_compat;
 pub use device_access::devices;
 #[cfg(test)]
 extern crate self as plexus_locus;
@@ -29,6 +30,7 @@ use futures::future::{BoxFuture, LocalBoxFuture};
 use plexus::peer::{self, Side};
 use plexus::tls::{Dial, Identity};
 use plexus::{Bytes, Caller, Link, PeerInterface, Server};
+use plexus_dispatch::Dispatch;
 use plexus_mls::{Machine, OPEN_WAIT, State, rusqlite::Connection};
 use simple_relay::door::{RPC_TIMEOUT, door_interface, relay_door::RelayDoor};
 use simple_relay::simple_inbox::{self, InboxError, LocalInbox, SimpleInbox};
@@ -68,6 +70,16 @@ fn authorized_service(
     })
 }
 
+/// The machine-key listener keeps its original handshake for existing CLIs.
+/// Terminal clients verify Dispatch separately at `dispatch._hash`.
+pub const OWNER_HELLO: &str = dispatch_compat::LEGACY_HASH;
+
+/// The owner and each authorized device mount handles to the same sessions.
+fn mount_dispatch(server: &mut Server, terminal: Dispatch) {
+    plexus_dispatch::dispatch::serve(terminal, server, Dispatch::NAMESPACE);
+    dispatch_compat::register(server);
+}
+
 /// The computer's controller for authorized Plexus services.
 pub struct Locus {
     dir: PathBuf,
@@ -78,7 +90,7 @@ pub struct Locus {
     /// The relay, this machine's TLS key, the person and the destination.
     identity: [String; 4],
     group: Arc<Group>,
-    terminal: agent_terminal::AgentTerminal,
+    terminal: Dispatch,
     services: Vec<Mount>,
     /// Started `--confirm`: a first pairing waits for a keystroke here.
     confirm: Arc<AtomicBool>,
@@ -264,9 +276,9 @@ impl Locus {
                 ..Default::default()
             }),
             services: Vec::new(),
-            terminal: agent_terminal::AgentTerminal::new(
-                Box::new(agent_terminal::terminal::pty::Pty),
-                agent_terminal::Programs::load(&dir.join("locus.json"))?,
+            terminal: Dispatch::new(
+                Box::new(plexus_dispatch::terminal::pty::Pty),
+                plexus_dispatch::Programs::load(&dir.join("locus.json"))?,
             ),
             confirm: Arc::default(),
         };
@@ -370,7 +382,7 @@ impl Locus {
     }
 
     /// The machine-key listener and sealed sessions share the same PTYs.
-    pub fn shared_terminal(&self) -> agent_terminal::AgentTerminal {
+    pub fn shared_terminal(&self) -> Dispatch {
         self.terminal.clone()
     }
     pub fn owner_server(&self) -> Arc<Server> {
@@ -380,12 +392,8 @@ impl Locus {
             &mut server,
             "devices",
         );
-        agent_terminal::locus::serve(
-            self.terminal.clone(),
-            &mut server,
-            agent_terminal::AgentTerminal::NAMESPACE,
-        );
-        server.hello(agent_terminal::AgentTerminal::HASH);
+        mount_dispatch(&mut server, self.terminal.clone());
+        server.hello(OWNER_HELLO);
         Arc::new(server)
     }
 
@@ -482,7 +490,7 @@ impl Locus {
 /// device row. Each device has its own row, so its own permission.
 pub(crate) fn serve_device(
     group: &Arc<Group>,
-    terminal: &agent_terminal::AgentTerminal,
+    terminal: &Dispatch,
     services: &[Mount],
     link: Link,
     remote: Option<computer::Remote>,

@@ -1,6 +1,7 @@
 //! A machine obtains authority only for a leaf authenticated by its own MLS
 //! session. The connection ends if a renewal is missed or policy changes.
-use plexus::{Connection, Server};
+use plexus::{Connection, PeerInterface, Server};
+use plexus_dispatch::Dispatch;
 use plexus_permissions::computer::{Delegation, Permit};
 use plexus_permissions::receipt::Receipt;
 use serde_json::json;
@@ -57,15 +58,16 @@ impl Remote {
     }
 }
 
-fn access(
-    permit: &Permit,
-    workload: &str,
-    terminal: &agent_terminal::AgentTerminal,
-) -> serde_json::Value {
-    let write = matches!(workload, "paired" | "terminal.read")
-        && permit.operations.contains("terminal.read")
-        && permit.operations.contains("terminal.write");
+fn access(permit: &Permit, workload: &str, terminal: &Dispatch) -> serde_json::Value {
+    let read = matches!(workload, "paired" | "terminal.read")
+        && permit.operations.contains("terminal.read");
+    let write = read && permit.operations.contains("terminal.write");
     let mut reply = json!({"canWrite":write});
+    if read {
+        // Older hosts omit this field. Clients can select the interface
+        // before binding, without retrying a refused call under another name.
+        reply["dispatch"] = json!(Dispatch::HASH);
+    }
     if write {
         reply["choices"] = json!(terminal.launch_choices());
     }
@@ -74,7 +76,7 @@ fn access(
 
 pub fn gate(
     server: &mut Server,
-    terminal: &agent_terminal::AgentTerminal,
+    terminal: &Dispatch,
     permit: Permit,
     workload: String,
     session: String,
@@ -106,7 +108,7 @@ pub fn server(
     workload: String,
     session: String,
     lease: plexus::PeerLease,
-    terminal: agent_terminal::AgentTerminal,
+    terminal: Dispatch,
     desktop: plexus_desktop::Policy,
     closed: tokio::sync::watch::Receiver<()>,
     reporter: Option<(String, mpsc::Sender<Receipt>)>,
@@ -130,7 +132,7 @@ mod tests {
 
     #[test]
     fn launch_choices_are_visible_only_on_a_writable_terminal_channel() {
-        let terminal = agent_terminal::AgentTerminal::default();
+        let terminal = Dispatch::default();
         let mut permit = Permit {
             group: "studio".into(),
             user: "ada".into(),
@@ -140,10 +142,10 @@ mod tests {
             revision: 0,
             operations: ["desktop.view".to_owned(), "terminal.read".to_owned()].into(),
         };
-        for workload in ["paired", "desktop.view", "terminal.read"] {
+        for workload in ["paired", "terminal.read"] {
             assert_eq!(
                 access(&permit, workload, &terminal),
-                json!({"canWrite":false})
+                json!({"canWrite":false, "dispatch":Dispatch::HASH})
             );
         }
         permit.operations.insert("terminal.write".into());
@@ -156,7 +158,7 @@ mod tests {
         for workload in ["paired", "terminal.read"] {
             assert_eq!(
                 access(&permit, workload, &terminal),
-                json!({"canWrite":true, "choices":{"folders":[],"agents":{}}})
+                json!({"canWrite":true, "dispatch":Dispatch::HASH, "choices":{"folders":[],"agents":{}}})
             );
         }
         permit.operations.remove("terminal.read");

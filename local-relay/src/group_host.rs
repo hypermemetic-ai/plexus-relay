@@ -5,6 +5,7 @@ use anyhow::{Result, bail, ensure};
 use ed25519_dalek::{Signer, SigningKey};
 use futures::{FutureExt, SinkExt, StreamExt};
 use plexus::Caller;
+use plexus_dispatch::Dispatch;
 use plexus_mls::{
     principal,
     workload::{Channel, Direction, Resource},
@@ -58,7 +59,7 @@ struct Host {
     policy: Policy,
     modes: std::collections::BTreeSet<String>,
     issuer: Option<String>,
-    terminal: agent_terminal::AgentTerminal,
+    terminal: Dispatch,
     desktop: plexus_desktop::Policy,
     book: Book,
     prefix: String,
@@ -146,9 +147,9 @@ impl Host {
             issuer,
             modes,
             policy: Policy::default(),
-            terminal: agent_terminal::AgentTerminal::new(
-                Box::new(agent_terminal::terminal::pty::Pty),
-                agent_terminal::Programs::load(&dir.join("locus.json"))?,
+            terminal: Dispatch::new(
+                Box::new(plexus_dispatch::terminal::pty::Pty),
+                plexus_dispatch::Programs::load(&dir.join("locus.json"))?,
             ),
             desktop: plexus_desktop::Policy::new(dir),
             book,
@@ -456,7 +457,7 @@ pub async fn serve(
     mode: &str,
     dir: &Path,
     issuer: Option<String>,
-    terminal: Option<agent_terminal::AgentTerminal>,
+    terminal: Option<Dispatch>,
     waiting: &mut bool,
 ) -> Result<()> {
     let mut url = url::Url::parse(origin)?;

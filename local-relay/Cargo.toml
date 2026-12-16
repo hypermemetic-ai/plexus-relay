@@ -26,7 +26,7 @@ macos = ["plexus-desktop/macos"]
 windows = ["plexus-desktop/windows"]
 
 [dependencies]
-plexus-agent-terminal = { path = "../../agent-terminal" }
+plexus-dispatch = { path = "../../agent-terminal" }
 tokio-tungstenite = { version="0.30", features=["rustls-tls-webpki-roots"] }
 hex = "0.4"
 aes-gcm = "0.10"

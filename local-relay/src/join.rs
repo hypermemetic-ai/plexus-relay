@@ -1371,7 +1371,7 @@ mod tests {
         let serving = {
             let (machine, group) = (machine.clone(), group.clone());
             tokio::task::spawn_local(async move {
-                let terminal = agent_terminal::AgentTerminal::default();
+                let terminal = plexus_dispatch::Dispatch::default();
                 let services = [crate::authorized_service(
                     crate::Device::can_write,
                     |_, server| {

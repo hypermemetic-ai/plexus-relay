@@ -1,5 +1,6 @@
 //! Echo is served only on the authenticated channel inside the two logs.
 use plexus::PeerInterface;
+use plexus_dispatch::Dispatch;
 use std::{io::Write, sync::Arc};
 
 fn with_echo() -> plexus::Server {
@@ -12,12 +13,12 @@ pub fn echo_server() -> Arc<plexus::Server> {
     Arc::new(with_echo())
 }
 
-pub fn paired_server(terminal: agent_terminal::AgentTerminal) -> Arc<plexus::Server> {
+pub fn paired_server(terminal: Dispatch) -> Arc<plexus::Server> {
     session_server(terminal, None, |_| {})
 }
 
 pub(crate) fn session_server(
-    terminal: agent_terminal::AgentTerminal,
+    terminal: Dispatch,
     context: Option<plexus_desktop::Context>,
     register: impl FnOnce(&mut plexus::Server),
 ) -> Arc<plexus::Server> {
@@ -48,13 +49,9 @@ pub(crate) fn session_server(
         });
     }
     plexus_desktop::mount(&mut server, context);
-    agent_terminal::locus::serve(
-        terminal,
-        &mut server,
-        agent_terminal::AgentTerminal::NAMESPACE,
-    );
+    crate::mount_dispatch(&mut server, terminal);
     register(&mut server);
-    // Existing pages pin Echo at hello. The terminal client binds at locus._hash.
+    // Existing pages pin Echo at hello. The terminal client binds at dispatch._hash.
     server.hello(echo::Echo::HASH);
     Arc::new(server)
 }

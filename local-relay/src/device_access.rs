@@ -380,7 +380,7 @@ mod tests {
         let (conn, driver) = plexus::Connection::new(near, Some(crate::echo::HASH));
         tokio::spawn(driver);
         assert_eq!(
-            conn.call("locus.sessions", serde_json::json!({}))
+            conn.call("dispatch.sessions", serde_json::json!({}))
                 .await
                 .unwrap()
                 .get(),

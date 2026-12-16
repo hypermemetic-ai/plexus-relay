@@ -6,12 +6,24 @@ A standalone Plexus service keeps an inbox and an outbox of opaque bytes for eac
 
 ```
 browser ↔ relay (sealed messages) ↔ locus (computer)
-                                    ├─ agent terminal → Codex or Claude
+                                    ├─ Dispatch → Codex or Claude
                                     ├─ desktop
                                     └─ additional Plexus services
 ```
 
-Install the locus on the computer. The `plexus-locus` package builds `locus` and the compatibility commands `relay` and `local-relay`. They share keys, pairing state and configuration. Build beside the `agent-terminal` checkout (`plexus-agent-terminal`). Existing clients still call its `locus.*` methods.
+Install the locus on the computer. The `plexus-locus` package builds `locus` and the compatibility commands `relay` and `local-relay`. They share keys, pairing state and configuration.
+
+Build beside the `agent-terminal` checkout, which provides the `plexus-dispatch` crate.
+Locus mounts Dispatch on the owner, paired and group connections. They share
+a session registry. Each connection retains its own access checks.
+Call `dispatch.start` to open a session, `dispatch.write` to send input and
+`dispatch.events` to follow the structured response. Use `dispatch.watch`
+for terminal output.
+
+Existing clients can still call `locus.*` on the same sessions. The owner
+listener keeps its original handshake. The new `locus run` and `locus join`
+commands check `dispatch._hash` before using the generated client. Update and
+restart the running daemon when upgrading the CLI.
 
 [plexus-desktop](plexus-desktop/README.md) owns desktop sessions, TURN settings and transfer permissions. The locus supplies the authenticated device and its current access.
 
@@ -174,7 +186,7 @@ A Plexus frame can be up to 32 MiB. Both ends start with a single unacknowledged
 
 After window negotiation the browser collects frames from the current turn and posts them on the next microtask, without a timer. The sender packs as many whole frames as fit in one entry. Larger frames cross as consecutive fragments of up to 900 KiB. Both ends dispatch only whole frames. The page commits each opened MLS state with its outbox cursor before returning credit to the transport. The window leaves room for MLS overhead and receipts under the 16 MiB retention budget. A reader absent past the service's age limit can still see a gap.
 
-Plexus owns method dispatch, ordering, stream credit and cancel. The page starts a stream with one item of credit. It samples the first four consumed items of a general stream to size its window. For `locus.watch`, whose PTY output chunks have a known size limit, prefetch starts after the first consumed record. The target is at most 256 items and shrinks for larger observed frames. When the window holds at least 16 items the reader waits until one quarter remains before topping up. For example a 256-item stream can consume 192 items per top-up. Smaller windows still top up at half. Each grant stays within the same cap, with fewer ordered appends on a slow link. A stopped iterator exhausts its remaining credit, and returning it cancels the stream.
+Plexus owns method dispatch, ordering, stream credit and cancel. The page starts a stream with one item of credit. It samples the first four consumed items of a general stream to size its window. For `dispatch.watch`, whose PTY output chunks have a known size limit, prefetch starts after the first consumed record. The target is at most 256 items and shrinks for larger observed frames. When the window holds at least 16 items the reader waits until one quarter remains before topping up. For example a 256-item stream can consume 192 items per top-up. Smaller windows still top up at half. Each grant stays within the same cap, with fewer ordered appends on a slow link. A stopped iterator exhausts its remaining credit, and returning it cancels the stream.
 
 Each handshake uses fresh random nonces and session IDs. Only the machine's current in-memory session accepts frame data. The local receive transaction commits the ciphertext, advanced MLS state and inbox offset **before** passing a frame to the server. A redelivered offset or replayed MLS ciphertext cannot dispatch it again. A door reconnect, inbox gap, explicit close or replacement ends the old session. The local database keeps the session ID so the restarted machine can post its end notification, retrying the identical ciphertext if the append answer was lost. A queued old handshake can only obtain a new session ID. Frames from the previous session cannot use it.
 
@@ -193,6 +205,11 @@ Before starting the daemon, put `locus.json` in its destination data directory. 
   "env": {"HOME": "/home/owner", "TERM": "xterm-256color", "PATH": "/usr/bin:/bin"}
 }
 ```
+
+On paired and group terminal channels, `computer.access` includes the
+`dispatch` interface hash for every terminal reader, including watch-only
+devices. Older hosts omit the field. The browser chooses the interface from
+this response and checks its hash before invoking it.
 
 The private `computer.access` response includes `choices.folders` and
 `choices.agents` only for a paired or terminal session authorized for both

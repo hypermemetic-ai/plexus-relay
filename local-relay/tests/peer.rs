@@ -851,12 +851,12 @@ async fn a_paired_device_keeps_its_identity_but_needs_an_issuer_and_private_sess
     };
     assert!(watch_only());
     let start = json!({"kind":"true","cwd":folder});
-    let refused = timeout(WAIT, conn.call("locus.start", start.clone()))
+    let refused = timeout(WAIT, conn.call("dispatch.start", start.clone()))
         .await
         .unwrap();
     assert!(refused.is_err());
     relay(&["allow-input", &device]);
-    let started = timeout(WAIT, conn.call("locus.start", start))
+    let started = timeout(WAIT, conn.call("dispatch.start", start))
         .await
         .unwrap();
     assert!(!watch_only());

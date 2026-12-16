@@ -9,8 +9,6 @@ mod group_host;
 mod public_host;
 mod terminal_cli;
 
-#[cfg(unix)]
-use agent_terminal::AgentTerminal;
 use plexus::PeerInterface;
 use plexus::tls::Identity;
 use plexus_locus::{Locus, devices::Devices, join, pairing};
@@ -374,7 +372,7 @@ async fn main() -> io::Result<()> {
             }
             #[cfg(unix)]
             "run" | "join" => {
-                let client = AgentTerminal::client(conn);
+                let client = terminal_cli::bind(conn).await?;
                 let id = if command == "run" {
                     let cwd = get("--cwd")
                         .map_or_else(std::env::current_dir, |p| Ok(PathBuf::from(p)))?;

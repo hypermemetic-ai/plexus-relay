@@ -8,11 +8,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures::StreamExt;
 use plexus::{
-    Connection,
+    Connection, PeerInterface,
     tls::{Dial, Identity},
 };
+use plexus_dispatch::Dispatch;
+use plexus_locus::{Locus, computer};
+use plexus_permissions::computer::Permit;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use serde_json::{Value, json};
 
 const RELAY: &str = env!("CARGO_BIN_EXE_relay");
 const LIMIT: Duration = Duration::from_secs(10);
@@ -163,8 +168,6 @@ fn owner_runs_in_a_terminal_and_rejoins_the_same_log_by_offset() {
         .build()
         .unwrap();
     rt.block_on(async {
-        use agent_terminal::AgentTerminal;
-        use plexus::PeerInterface;
         let key = Identity::from_key_file(dir.join("relay.key")).unwrap();
         let port = fs::read_to_string(dir.join("terminal.port")).unwrap();
         let url = format!("wss://127.0.0.1:{}/", port.trim());
@@ -173,9 +176,9 @@ fn owner_runs_in_a_terminal_and_rejoins_the_same_log_by_offset() {
             .connect(&url)
             .await
             .unwrap();
-        let (connection, drive) = Connection::new(wire, Some(AgentTerminal::HASH));
+        let (connection, drive) = Connection::new(wire, Some(plexus_locus::OWNER_HELLO));
         tokio::spawn(drive);
-        let client = AgentTerminal::client(connection);
+        let client = Dispatch::client(connection);
         tokio::time::timeout(LIMIT, async {
             loop {
                 let session = client.sessions().await.unwrap().pop().unwrap();
@@ -226,8 +229,6 @@ fn owner_runs_in_a_terminal_and_rejoins_the_same_log_by_offset() {
 
 #[tokio::test]
 async fn loopback_requires_the_machine_key_even_when_the_port_and_pin_are_known() {
-    use agent_terminal::AgentTerminal;
-    use plexus::PeerInterface;
     let home = tempfile::tempdir().unwrap();
     let (_daemon, dir, url) = daemon(home.path());
     let owner = Identity::from_key_file(dir.join("relay.key")).unwrap();
@@ -237,10 +238,10 @@ async fn loopback_requires_the_machine_key_even_when_the_port_and_pin_are_known(
         let url = url.clone();
         async move {
             let (wire, _) = dial.connect(&url).await?;
-            let (conn, drive) = Connection::new(wire, Some(AgentTerminal::HASH));
+            let (conn, drive) = Connection::new(wire, Some(plexus_locus::OWNER_HELLO));
             tokio::spawn(drive);
             conn.ready().await.map_err(std::io::Error::other)?;
-            AgentTerminal::client(conn)
+            Dispatch::client(conn)
                 .sessions()
                 .await
                 .map_err(std::io::Error::other)
@@ -259,4 +260,137 @@ async fn loopback_requires_the_machine_key_even_when_the_port_and_pin_are_known(
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn dispatch_and_existing_clients_share_sessions_and_require_write_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = json!({"programs":{"check":["/bin/true"]},"folders":[dir.path()]});
+    fs::write(dir.path().join("locus.json"), config.to_string()).unwrap();
+    let owner = Identity::generate().unwrap();
+    let relay = Identity::generate().unwrap();
+    let host = Locus::open(dir.path(), &owner, relay.principal(), "person", "work").unwrap();
+
+    let (wire, local) = plexus::pair();
+    tokio::spawn(host.owner_server().serve(local));
+    // A previously installed owner CLI pins this hello, then calls locus.*.
+    let (conn, drive) = Connection::new(wire, Some("fcf27c9ab423279a"));
+    tokio::spawn(drive);
+    conn.ready().await.unwrap();
+    let session = Dispatch::client(conn.clone())
+        .start(
+            "check".into(),
+            dir.path().display().to_string(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let sessions = conn.call("locus.sessions", json!({})).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(sessions.get()).unwrap()[0]["id"],
+        session.id
+    );
+
+    // Exercise the real method gate with the route metadata of each private channel.
+    for workload in ["paired", "terminal.read"] {
+        let permit = Permit {
+            group: "studio".into(),
+            user: "person".into(),
+            browser: "key:reader".into(),
+            host: "machine".into(),
+            generation: "current".into(),
+            revision: 0,
+            operations: ["terminal.read".to_owned()].into(),
+        };
+        let (client, wire) = plexus::pair();
+        let wire =
+            wire.with_private_mls(&permit.browser, &permit.host, &permit.group, workload, "s");
+        let caller = plexus::Caller::new(permit.browser.clone());
+        let (_lifetime, closed) = tokio::sync::watch::channel(());
+        let server = computer::server(
+            permit,
+            workload.into(),
+            "s".into(),
+            plexus::PeerLease::until(std::future::pending()),
+            host.shared_terminal(),
+            plexus_desktop::Policy::new(dir.path()),
+            closed,
+            None,
+        );
+        tokio::spawn(server.serve_as(wire, caller));
+        let (reader, drive) = Connection::new(client, Some(plexus_locus::echo::HASH));
+        tokio::spawn(drive);
+        reader.ready().await.unwrap();
+        let access = reader.call("computer.access", json!({})).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(access.get()).unwrap(),
+            json!({"canWrite":false,"dispatch":Dispatch::HASH})
+        );
+        for route in ["dispatch", "locus"] {
+            let sessions = reader
+                .call(&format!("{route}.sessions"), json!({}))
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(sessions.get()).unwrap()[0]["id"],
+                session.id
+            );
+            let mut frames = reader
+                .stream(&format!("{route}.watch"), json!({"id":session.id}))
+                .unwrap();
+            let frame = tokio::time::timeout(LIMIT, frames.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(serde_json::from_str::<Value>(frame.get()).unwrap()["screen"].is_object());
+            drop(frames);
+            for (method, args) in [
+                ("start", json!({"kind":"check","cwd":dir.path()})),
+                ("write", json!({"id":session.id,"keys":"eA=="})),
+            ] {
+                let error = reader
+                    .call(&format!("{route}.{method}"), args)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code(), Some("forbidden"), "{route}.{method}: {error}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cli_requires_dispatch_before_joining_an_older_or_incompatible_daemon() {
+    use plexus::tls::Listen;
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("relay.key");
+    fs::write(&key, [99u8; 32]).unwrap();
+    let owner = Identity::from_key_file(key).unwrap();
+    for wrong_hash in [false, true] {
+        let mut server = plexus::Server::new();
+        server.hello(plexus_locus::OWNER_HELLO);
+        if wrong_hash {
+            server.method("dispatch._hash", |_| async { plexus::raw(&"different") });
+        }
+        let address = Listen::new(&owner, [owner.principal()])
+            .unwrap()
+            .spawn("127.0.0.1:0".parse().unwrap(), std::sync::Arc::new(server))
+            .await
+            .unwrap();
+        fs::write(dir.path().join("terminal.port"), address.port().to_string()).unwrap();
+        let command = tokio::process::Command::new(env!("CARGO_BIN_EXE_locus"))
+            .args(["join", "1", "--data"])
+            .arg(dir.path())
+            .kill_on_drop(true)
+            .output();
+        let result = tokio::time::timeout(LIMIT, command).await.unwrap().unwrap();
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success());
+        assert!(
+            message.contains("Update and restart the running Locus daemon"),
+            "{message}"
+        );
+    }
 }

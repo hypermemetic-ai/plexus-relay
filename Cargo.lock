@@ -3072,23 +3072,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
-name = "plexus-agent-terminal"
-version = "0.1.0"
-dependencies = [
- "futures",
- "httparse",
- "libc",
- "plexus-rpc",
- "portable-pty",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tungstenite",
- "vt100",
-]
-
-[[package]]
 name = "plexus-credentials"
 version = "0.0.0"
 dependencies = [
@@ -3131,6 +3114,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "plexus-dispatch"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "httparse",
+ "libc",
+ "plexus-rpc",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tungstenite",
+ "vt100",
+]
+
+[[package]]
 name = "plexus-gen"
 version = "0.0.0"
 dependencies = [
@@ -3162,9 +3162,9 @@ dependencies = [
  "hmac 0.12.1",
  "openssl",
  "p256 0.13.2",
- "plexus-agent-terminal",
  "plexus-credentials",
  "plexus-desktop",
+ "plexus-dispatch",
  "plexus-mls",
  "plexus-mls-endpoint",
  "plexus-permissions",
