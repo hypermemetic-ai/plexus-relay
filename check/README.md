@@ -59,7 +59,7 @@ The benchmark runs one warm-up and 25 sequential short `echo.say` calls in Chrom
 
 ## Shared terminal
 
-`node --test check/terminal.test.mjs` exercises the generated locus client over a paired Chromium session. The fixture writes a Python stand-in into a temporary directory and lists its absolute path and one project directory in the machine's launch policy. It requires Python 3 at `/usr/bin/python3`.
+`node --test check/terminal.test.mjs` exercises the generated Dispatch client over a paired Chromium session. The fixture writes a Python stand-in into a temporary directory and lists its absolute path and one project directory in the machine's launch policy. It requires Python 3 at `/usr/bin/python3`.
 
 The first test runs the stand-in through `relay run`, writes from the owner's terminal before opening the page, and checks the current screen. The page then sends 72 writes during 224 lines of PTY output. The check compares all live bytes with the local terminal and replays the same bytes from the page's saved offset.
 

@@ -1,7 +1,7 @@
 import { Codec, Connection, type Channel } from "./plexus-rt.ts";
 import { EchoClient } from "./echo.plexus.ts";
 import { PrivateLink } from "./paired.ts";
-import { Terminals } from "./terminals.ts";
+import { bindTerminals } from "./terminals.ts";
 
 // Every field below is inside one MLS private message. Only a complete
 // reassembled frame is passed to the Plexus codec.
@@ -191,7 +191,7 @@ export async function openLocal(
     streamWindow(method, taken, largest) {
       // PTY output chunks are bounded at the source. Start prefetching as
       // soon as its first screen or replay record has been consumed.
-      if (!windowed || (method !== "locus.watch" && taken < 4)) return 1;
+      if (!windowed || (method !== "dispatch.watch" && method !== "locus.watch" && taken < 4)) return 1;
       return Math.max(1, Math.min(256, Math.floor(fragmentLimit / largest)));
     },
     receive(on) { receive = frame => inner.receive(frame, on); },
@@ -299,7 +299,7 @@ export async function openLocal(
         const { DesktopClient } = await import("./desktop.plexus.ts");
         return new DesktopClient(connection).bind();
       },
-      terminals: () => new Terminals(connection).bind(),
+      terminals: () => bindTerminals(connection, access),
       async close() {
         stop();
         await Promise.all([closing, reader]);

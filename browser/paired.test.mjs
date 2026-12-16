@@ -26,7 +26,7 @@ function endpoints(t) {
 
 test("refuse application traffic before two welcomes and refuse mixed replies",t=>{
   const a=endpoints(t),b=endpoints(t);
-  assert.throws(()=>a.link.send(serialize({method:"locus.sessions"}),assert.fail));
+  assert.throws(()=>a.link.send(serialize({method:"dispatch.sessions"}),assert.fail));
   assert.throws(()=>a.link.receive(serialize({hello:"plaintext"}),assert.fail));
   for(const altered of [{host:"other"},{browser:"other"},{protocol:"old"},{read:b.reply.read},{read:a.reply.write}]){
     assert.throws(()=>a.link.receive(serialize({...a.reply,...altered}),assert.fail));
@@ -62,5 +62,5 @@ test("two fresh MLS directions carry whole frames, with replay and cross-session
     } finally {opened.free()}
   }
   assert.deepEqual(received,[sent]);
-  assert.throws(()=>a.link.receive(serialize({method:"locus.start"}),assert.fail));
+  assert.throws(()=>a.link.receive(serialize({method:"dispatch.start"}),assert.fail));
 });
