@@ -18,8 +18,9 @@ Locus mounts Dispatch on the owner, paired and group connections. They share
 a session registry. Each connection retains its own access checks.
 Writers call `dispatch.catalog` with a listed program and folder, then
 `dispatch.start` with optional model, effort and mode choices. Use
-`dispatch.send` for a prompt or interrupt. Follow `dispatch.events` for
-typed replies and pass the last applied offset to reconnect. Use
+`dispatch.send` for a prompt or interrupt. Start with `dispatch.messages`
+for the newest page of a specific session and follow `dispatch.events`
+from that page's cursor. Pass the last applied offset to reconnect. Use
 `dispatch.watch` for terminal output and `dispatch.write` for individual
 terminal keys.
 
@@ -29,6 +30,11 @@ client at `dispatch._hash`. The browser build exports the paired activation
 IR with `echo-ir` and runs `plexus-gen ts` to generate `DispatchClient`.
 `Terminals` extends it with terminal follow and reconnect behavior.
 Upgrade the daemon and clients together.
+
+The optional [managed provider setup](local-relay/PROVIDERS.md) describes
+the separate owner authorization, public identity pins and limits of sharing
+across computers. The browser binds the generated `ProvisioningClient`
+only on an eligible connection.
 
 [plexus-desktop](plexus-desktop/README.md) owns desktop sessions, TURN settings and transfer permissions. The locus supplies the authenticated device and its current access.
 

@@ -25,6 +25,7 @@ locus card [--destination NAME]
 locus run PROGRAM [--cwd DIR] [--destination NAME]
 locus join SESSION [--after OFFSET] [--destination NAME]
 locus approve-join [--data DIR]
+locus provider-identity --data DIR
 locus devices | audit [--destination NAME]
 locus watch-only DEVICE | allow-input DEVICE | remove DEVICE [--destination NAME]
 locus share DEVICE --mode clipboard|file < input
@@ -171,7 +172,7 @@ async fn main() -> io::Result<()> {
             subject.into_string().map_err(|_| usage())?
         }
         "group" | "" | "connect" | "resume" | "pair" | "audit" | "devices" | "card"
-        | "approve-join" => String::new(),
+        | "approve-join" | "provider-identity" => String::new(),
         _ => return Err(usage()),
     };
     let mut options = HashMap::new();
@@ -281,6 +282,14 @@ async fn main() -> io::Result<()> {
         || matches!(command, "" | "pair" | "connect" | "resume") && name.is_none()
     {
         return Err(usage());
+    }
+    if command == "provider-identity" {
+        if options.len() != 1 {
+            return Err(usage());
+        }
+        let dir = Path::new(get("--data").ok_or_else(usage)?);
+        println!("{}", plexus_locus::providers::public_identity(dir)?);
+        return Ok(());
     }
     let dir = if let Some(dir) = get("--data") {
         PathBuf::from(dir)

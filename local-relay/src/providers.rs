@@ -304,14 +304,17 @@ impl Route {
             hex::decode(&self.peer_key).map_err(|_| Denied)?,
         ))
     }
-    fn permits(&self, p: &Permit) -> bool {
+    fn local_use(&self, p: &Permit) -> bool {
         self.group == p.group
             && self.host == p.host
             && self.owner == p.user
+            && !p.generation.is_empty()
+    }
+    fn permits(&self, p: &Permit) -> bool {
+        self.local_use(p)
             && p.provider_peers
                 .get(&self.peer)
                 .is_some_and(|g| !g.is_empty())
-            && !p.generation.is_empty()
     }
     fn matches(&self, q: &ProviderRequest) -> bool {
         self.provider == q.provider
@@ -380,19 +383,32 @@ impl Store {
         let local = identity(dir)?;
         let entries: Vec<Route> = serde_json::from_slice(&raw).map_err(|_| invalid())?;
         let mut ids = BTreeSet::new();
-        let mut slots = BTreeSet::new();
+        let mut slots = BTreeMap::new();
+        let mut targets = BTreeSet::new();
         for item in &entries {
             item.validate(&local)?;
+            let slot = (
+                &item.group,
+                &item.host,
+                &item.owner,
+                &item.provider,
+                &item.profile,
+                &item.program,
+                &item.project,
+            );
             if !ids.insert((&item.group, &item.host, &item.id))
-                || !slots.insert((
-                    &item.group,
-                    &item.host,
-                    &item.owner,
-                    &item.provider,
-                    &item.profile,
-                    &item.program,
-                    &item.project,
-                ))
+                || !targets.insert((slot, &item.peer))
+            {
+                return Err(invalid());
+            }
+            // One owner may explicitly nominate several peers for the same
+            // source profile. Never accept a second writer to a target slot.
+            if let Some(other) = slots.insert(slot, item)
+                && (!other.source()
+                    || !item.source()
+                    || item.credential != other.credential
+                    || item.version != other.version
+                    || item.method != other.method)
             {
                 return Err(invalid());
             }
@@ -650,7 +666,6 @@ impl Provisioning {
         if !lease.live()
             || !p.operations.contains("terminal.read")
             || !p.operations.contains("terminal.write")
-            || p.provider_peers.is_empty()
         {
             return Err(Denied);
         }
@@ -752,11 +767,28 @@ impl Provisioning {
         let r = m
             .entries
             .iter()
-            .find(|r| r.permits(p) && r.matches(q))
+            .find(|r| {
+                r.matches(q)
+                    && (if r.source() {
+                        r.local_use(p)
+                    } else {
+                        r.permits(p)
+                    })
+            })
             .ok_or(Denied)?;
         let (context, bytes) = if r.source() {
             (
-                r.context(p, "owner", 0)?,
+                serde_json::to_vec(&(
+                    "owner",
+                    &p.group,
+                    &p.host,
+                    &p.generation,
+                    &p.user,
+                    &r.provider,
+                    &r.profile,
+                    r.version,
+                ))
+                .map_err(|_| Unavailable)?,
                 Zeroizing::new(r.credential.as_deref().ok_or(Denied)?.as_bytes().to_vec()),
             )
         } else {

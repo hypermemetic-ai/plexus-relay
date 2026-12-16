@@ -104,6 +104,13 @@ pub fn gate(
     });
 }
 
+/// Host services shared across the separately authorized group channels.
+pub struct Services {
+    pub terminal: Dispatch,
+    pub profiles: crate::providers::Store,
+    pub desktop: plexus_desktop::Policy,
+}
+
 /// A group connection exposes the same terminal and desktop server. Its
 /// operations are already intersected with the locally selected mode.
 pub fn server(
@@ -111,12 +118,15 @@ pub fn server(
     workload: String,
     session: String,
     lease: plexus::PeerLease,
-    terminal: Dispatch,
-    profiles: crate::providers::Store,
-    desktop: plexus_desktop::Policy,
+    services: Services,
     closed: tokio::sync::watch::Receiver<()>,
     reporter: Option<(String, mpsc::Sender<Receipt>)>,
 ) -> std::sync::Arc<Server> {
+    let Services {
+        terminal,
+        profiles,
+        desktop,
+    } = services;
     let write = permit.operations.contains("terminal.write");
     let control = permit.operations.contains("desktop.control");
     let ctx =

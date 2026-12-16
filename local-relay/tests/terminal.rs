@@ -342,9 +342,11 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
             workload.into(),
             "s".into(),
             plexus::PeerLease::until(std::future::pending()),
-            host.shared_terminal(),
-            Default::default(),
-            plexus_desktop::Policy::new(dir.path()),
+            computer::Services {
+                terminal: host.shared_terminal(),
+                profiles: Default::default(),
+                desktop: plexus_desktop::Policy::new(dir.path()),
+            },
             closed,
             None,
         );

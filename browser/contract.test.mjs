@@ -82,18 +82,20 @@ test("Dispatch binds once, streams typed events, cancels, and never repeats a wr
   const { bindTerminals } = await import("./dist/terminals.js");
   const calls = [];
   let cancelled = false;
+  const choice = {id:"test",label:"Test",provider:"studio",profile:"p",access:"portable_key",
+    availability:"ready",source:"machine",binding:"account-version",selection:"opaque",efforts:["high"]};
   const terms = await bindTerminals({
     async call(method, params) {
       calls.push(method);
       if (method === "dispatch._hash") return DispatchClient.interface;
       if (method === "dispatch.catalog") {
         assert.deepEqual(params, {kind:"codex",cwd:"/project"});
-        return {attachments:true,models:[{id:"test",label:"Test",provider:"studio",profile:"p",access:"portable_key",availability:"ready",source:"machine",selection:"opaque",efforts:["high"]}],efforts:[],modes:["plan"],
+        return {"requires-model":true,attachments:true,models:[choice],efforts:[],modes:["plan"],
           commands:[{name:"$check",description:"Check tests",kind:"skill"}]};
       }
       if (method === "dispatch.start") {
         assert.deepEqual(params.options,{selection:"opaque",model:"test",effort:"high",mode:"plan"});
-        return {id:"x", kind:params.kind, started:1, options:params.options};
+        return {id:"x", kind:params.kind, started:1, choice, options:params.options};
       }
       if (method === "dispatch.messages") {
         assert.deepEqual(params, {id:"x",started:1,before:undefined,limit:30});
@@ -129,10 +131,13 @@ test("Dispatch binds once, streams typed events, cancels, and never repeats a wr
   assert.equal(catalog.models[0].access,"portable-key");
   assert.equal(catalog.models[0].provider,"studio");
   assert.equal(catalog.attachments,true);
+  assert.equal(catalog.requiresModel,true);
+  assert.equal(catalog.models[0].binding,"account-version");
   const options = {selection:catalog.models[0].selection, model:catalog.models[0].id, effort:catalog.models[0].efforts[0], mode:catalog.modes[0]};
   const session = await terms.start("codex", "/project", undefined, undefined, undefined, options);
   assert.equal(session.started, 1n);
   assert.deepEqual(session.options,options);
+  assert.deepEqual(session.choice,catalog.models[0]);
   const page = await terms.messages(session.id, session.started, undefined, 30);
   assert.equal(page.previous,7n);
   assert.equal(page.messages[0].response.val.text,"previous reply");

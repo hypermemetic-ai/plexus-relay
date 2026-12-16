@@ -212,6 +212,97 @@ fn changed_caller_peer_lease_and_group_cannot_reuse_an_approval() {
 }
 
 #[test]
+fn losing_a_recipient_does_not_revoke_the_owners_independent_profile() {
+    let Pair { from, a, .. } = fixtures("portable_key");
+    let q = query(from.path(), true);
+    let (revision, _) = a.profile(&q).unwrap();
+    let mut owner = permit(true);
+    owner.provider_peers.clear();
+    let local = issue(&a.store, owner.clone());
+    assert_eq!(local.profile(&q).unwrap().0, revision);
+    assert!(local.issue(ID, REQUEST).is_err());
+    assert!(local.inspect().unwrap().is_empty());
+    owner.user = "another".into();
+    assert!(issue(&a.store, owner).profile(&q).is_err());
+}
+#[test]
+fn new_versions_require_a_fresh_approval_and_reject_the_old_envelope() {
+    let Pair { a, b, from, to } = fixtures("portable_key");
+    let packet = a.issue(ID, REQUEST).unwrap();
+    b.receive(ID, REQUEST, &packet).unwrap();
+    let query = query(to.path(), false);
+    let prior = b.profile(&query).unwrap().0;
+    b.remove(ID, REQUEST).unwrap();
+    for dir in [from.path(), to.path()] {
+        let mut routes: Value = serde_json::from_slice(&fs::read(dir.join(FILE)).unwrap()).unwrap();
+        routes[0]["version"] = json!(2);
+        if dir == from.path() {
+            routes[0]["credential"] = json!("new-test-only-account");
+        }
+        enroll(dir, &routes);
+    }
+    assert!(b.profile(&query).is_err());
+    let source = session(from.path(), true);
+    let recipient = session(to.path(), false);
+    assert!(matches!(
+        recipient.inspect().unwrap()[0].state,
+        State::Available
+    ));
+    assert!(recipient.receive(ID, REQUEST, &packet).is_err());
+    assert!(recipient.profile(&query).is_err());
+    let fresh = source.issue(ID, OTHER).unwrap();
+    recipient.receive(ID, OTHER, &fresh).unwrap();
+    let (revision, credential) = recipient.profile(&query).unwrap();
+    assert_ne!(revision, prior);
+    assert!(credential.as_slice() == b"new-test-only-account");
+    assert!(recipient.remove(ID, REQUEST).is_err());
+    assert!(recipient.profile(&query).is_ok());
+}
+
+#[test]
+fn explicit_recipients_and_groups_have_independent_status() {
+    let Pair {
+        a: _,
+        b,
+        from,
+        to: _to,
+    } = fixtures("portable_key");
+    let extra = tempdir().unwrap();
+    let pin = public_identity(extra.path()).unwrap();
+    let routes: Value = serde_json::from_slice(&fs::read(from.path().join(FILE)).unwrap()).unwrap();
+    let original = &routes[0];
+    let mut second = original.clone();
+    second["id"] = json!("different-recipient");
+    second["peer"] = json!("other");
+    second["peer_key"] = json!(pin);
+    let mut group = original.clone();
+    group["group"] = json!("second-group");
+    enroll(from.path(), &json!([original, second, group]));
+    let store = Store::load(from.path()).unwrap();
+    let mut p = permit(true);
+    let one = issue(&store, p.clone());
+    assert_eq!(one.inspect().unwrap().len(), 1);
+    assert!(one.issue("different-recipient", REQUEST).is_err());
+    p.provider_peers.insert("other".into(), "third".into());
+    let both = issue(&store, p.clone());
+    assert_eq!(both.inspect().unwrap().len(), 2);
+    let packet = both.issue("different-recipient", REQUEST).unwrap();
+    assert!(b.receive(ID, REQUEST, &packet).is_err());
+    assert!(matches!(b.inspect().unwrap()[0].state, State::Available));
+    let packet = both.issue(ID, OTHER).unwrap();
+    p.group = "second-group".into();
+    let other_group = issue(&store, p);
+    let visible = other_group.inspect().unwrap();
+    assert_eq!(visible.len(), 1);
+    assert!(matches!(visible[0].state, State::Available));
+    assert!(visible[0].request.is_none());
+    b.receive(ID, OTHER, &packet).unwrap();
+    second["credential"] = json!("unrelated-test-account");
+    enroll(from.path(), &json!([original, second]));
+    assert!(Store::load(from.path()).is_err());
+}
+
+#[test]
 fn delegated_access_never_moves_the_sources_account() {
     let Pair {
         a,
@@ -288,9 +379,11 @@ async fn private_rpc_gates_management_separately_from_chat_write() {
             "terminal.read".into(),
             "s".into(),
             PeerLease::until(std::future::pending()),
-            Dispatch::default(),
-            Store::load(to.path()).unwrap(),
-            plexus_desktop::Policy::new(to.path()),
+            crate::computer::Services {
+                terminal: Dispatch::default(),
+                profiles: Store::load(to.path()).unwrap(),
+                desktop: plexus_desktop::Policy::new(to.path()),
+            },
             closed,
             None,
         );

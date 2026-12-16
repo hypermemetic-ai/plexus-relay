@@ -305,9 +305,11 @@ impl Host {
                 workload.into(),
                 id.into(),
                 lease.clone(),
-                self.terminal.clone(),
-                self.providers.clone(),
-                self.desktop.clone(),
+                plexus_locus::computer::Services {
+                    terminal: self.terminal.clone(),
+                    profiles: self.providers.clone(),
+                    desktop: self.desktop.clone(),
+                },
                 closed,
                 v["audit"]
                     .as_str()
