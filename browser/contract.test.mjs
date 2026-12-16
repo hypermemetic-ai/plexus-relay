@@ -256,12 +256,14 @@ test("generated Dispatch pages saved harness sessions and messages over a Plexus
   const [browser,host] = pair(), codec = await Codec.load();
   const connection = new Connection(browser,codec), server = new Server(host,codec);
   const calls = [], reference = "history-0123456789abcdef", next = "history-0000000000000001";
-  const session = {agent:"codex",reference,title:"A saved conversation",project:"Demo",updated:1797000000123n,archived:true};
+  const session = {agent:"codex",reference,title:"A saved conversation",project:"Demo",updated:1797000000123n,
+    archived:true,resumable:false,reason:"Archived conversations are read-only."};
+  const eligible = {...session,reference:next,title:"Continue the review",archived:false,resumable:true,reason:undefined};
   const item = {session:reference,agent:"codex",time:session.updated};
   serveDispatch({
     async history(agent,after,limit) {
       calls.push(["history",agent,after,limit]);
-      return after ? {sessions:[],unavailable:[],truncated:false} :
+      return after ? {sessions:[eligible],unavailable:[],truncated:false} :
         {sessions:[session],next,unavailable:["claude"],truncated:true};
     },
     async conversation(ref,before,limit) {
@@ -277,7 +279,8 @@ test("generated Dispatch pages saved harness sessions and messages over a Plexus
   const terms = await bindTerminals(connection,{canWrite:true,canReadHistory:true});
   const first = await terms.history(undefined,undefined,1);
   assert.deepEqual(first,{sessions:[session],next,unavailable:["claude"],truncated:true});
-  assert.equal((await terms.history("codex",first.next,10)).next,undefined);
+  assert.deepEqual(await terms.history("codex",first.next,10),
+    {sessions:[eligible],next:undefined,unavailable:[],truncated:false});
   const page = await terms.conversation(first.sessions[0].reference,undefined,1);
   assert.equal(page.cursor,500n);
   assert.equal(page.previous,208n);

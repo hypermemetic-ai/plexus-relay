@@ -14,6 +14,7 @@ use plexus::tls::Identity;
 #[cfg(unix)]
 use plexus_dispatch::Dispatch;
 use plexus_locus::{Locus, devices::Devices, join, pairing};
+use zeroize::Zeroizing;
 
 const USAGE: &str = "\
 locus group --origin URL --group ID [--name NAME | --key-file HOST] [--wait-registration] --mode connect|chat|terminal.read,terminal.write|desktop.view,desktop.control [--data DIR --server-key PIN]
@@ -37,12 +38,15 @@ the local default for paired browsers with a current signed desktop grant.
 Use remember-view or remember-control for one named browser across restarts.
 Off revokes that browser. Temporary view and control expire after 15 minutes.";
 
-fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::Result<Identity> {
-    if let Some(file) = explicit {
-        return Identity::from_key_file(file);
-    }
-    let file = dir.join("relay.key");
-    if create && !file.exists() {
+fn local_identity(
+    dir: &Path,
+    explicit: Option<&OsString>,
+    create: bool,
+) -> io::Result<(Identity, Zeroizing<[u8; 32]>)> {
+    let file = explicit
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dir.join("relay.key"));
+    if create && explicit.is_none() && !file.exists() {
         let mut directories = std::fs::DirBuilder::new();
         directories.recursive(true);
         #[cfg(unix)]
@@ -52,9 +56,9 @@ fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::
         }
         directories.create(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        let mut seed = [0; 32];
-        getrandom::fill(&mut seed).map_err(|_| io::Error::other("system RNG unavailable"))?;
-        temp.write_all(&seed)?;
+        let mut seed = Zeroizing::new([0; 32]);
+        getrandom::fill(seed.as_mut()).map_err(|_| io::Error::other("system RNG unavailable"))?;
+        temp.write_all(seed.as_ref())?;
         temp.as_file().sync_all()?;
         if let Err(e) = temp.persist_noclobber(&file)
             && e.error.kind() != io::ErrorKind::AlreadyExists
@@ -62,7 +66,31 @@ fn local_identity(dir: &Path, explicit: Option<&OsString>, create: bool) -> io::
             return Err(e.error);
         }
     }
-    Identity::from_key_file(file)
+    // Read once so the TLS identity and Dispatch signer always describe
+    // the same registration, even if the key file is rotated during startup.
+    // Match Identity::from_key_file's raw and Synapse base64 formats.
+    use base64::{
+        Engine,
+        alphabet::{STANDARD, URL_SAFE},
+        engine::DecodePaddingMode,
+        engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig},
+    };
+    let bytes = Zeroizing::new(std::fs::read(file)?);
+    let mut seed = Zeroizing::new([0; 32]);
+    if bytes.len() == seed.len() {
+        seed.copy_from_slice(&bytes);
+    } else {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid Ed25519 seed file");
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?.trim();
+        let config = GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent);
+        if ![&STANDARD, &URL_SAFE].into_iter().any(|alphabet| {
+            GeneralPurpose::new(alphabet, config).decode_slice(text, seed.as_mut()) == Ok(32)
+        }) {
+            return Err(invalid());
+        }
+    }
+    Ok((Identity::from_seed(*seed)?, seed))
 }
 
 // Keep the CLI, App2 installer and desktop command on the same identity.
@@ -371,8 +399,9 @@ async fn main() -> io::Result<()> {
         println!("{}", join::card(&dir)?.encode());
         return Ok(());
     }
-    let me = local_identity(&dir, get("--key-file"), command == "pair")?;
+    let (me, seed) = local_identity(&dir, get("--key-file"), command == "pair")?;
     if !matches!(command, "pair" | "") {
+        drop(seed);
         let conn = terminal_cli::connect(&dir, &me).await?;
         match command {
             #[cfg(windows)]
@@ -488,7 +517,9 @@ async fn main() -> io::Result<()> {
         return Err(usage());
     }
     let _agents = terminal_cli::own_agents(&dir)?;
-    let mut local = Locus::open(&dir, &me, text("--server-key")?, text("--user")?, name)?;
+    let mut local = Locus::open(&dir, &me, text("--server-key")?, text("--user")?, name)?
+        .with_conversation_key(*seed);
+    drop(seed);
     if let Some(control) = paired_desktop {
         local = local.with_paired_desktop(control);
     }
@@ -612,6 +643,36 @@ async fn setup_desktop(conn: plexus::Connection) -> io::Result<()> {
 #[cfg(test)]
 mod paths {
     use super::*;
+    #[test]
+    fn paired_dispatch_and_tls_use_the_same_selected_machine_key() {
+        use base64::{
+            Engine,
+            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (paired, key) = local_identity(dir.path(), None, true).unwrap();
+        assert_eq!(
+            paired.principal(),
+            Identity::from_seed(*key).unwrap().principal()
+        );
+        let path = dir.path().join("explicit.key");
+        let seed = [0xff; 32];
+        for bytes in [
+            seed.to_vec(),
+            format!("{}\n", STANDARD.encode(seed)).into_bytes(),
+            URL_SAFE_NO_PAD.encode(seed).into_bytes(),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            let explicit = path.clone().into_os_string();
+            let (me, key) = local_identity(dir.path(), Some(&explicit), false).unwrap();
+            assert_eq!(*key, seed);
+            assert_eq!(
+                me.principal(),
+                Identity::from_key_file(&path).unwrap().principal()
+            );
+        }
+    }
+
     #[test]
     fn private_named_folder_and_old_identity_never_shadow_each_other() {
         let temp = tempfile::tempdir().unwrap();
