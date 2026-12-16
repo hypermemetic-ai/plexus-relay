@@ -23,6 +23,7 @@ fn permit(source: bool) -> Permit {
         revision: 10,
         operations: ["terminal.read".into(), "terminal.write".into()].into(),
         harness_history: false,
+        computer_peers: Default::default(),
         provider_peers: [(peer.into(), peer_gen.into())].into(),
     }
 }

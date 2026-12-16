@@ -60,6 +60,7 @@ struct Host {
     modes: std::collections::BTreeSet<String>,
     issuer: Option<String>,
     roster: String,
+    computer_roster: String,
     providers: plexus_locus::providers::Store,
     terminal: Dispatch,
     desktop: plexus_desktop::Policy,
@@ -98,6 +99,7 @@ impl Host {
             "pin --server-key for all services"
         );
         ensure!(!modes.contains("terminal.write") || modes.contains("terminal.read"));
+        ensure!(!modes.contains("terminal.history") || modes.contains("terminal.read"));
         ensure!(!modes.contains("desktop.control") || modes.contains("desktop.view"));
         let chat = modes.contains("chat");
         let scopes = [
@@ -150,11 +152,13 @@ impl Host {
             modes,
             policy: Policy::default(),
             roster: String::new(),
+            computer_roster: String::new(),
             providers: plexus_locus::providers::Store::load(dir)?,
             terminal: Dispatch::new(
                 Box::new(plexus_dispatch::terminal::pty::Pty),
                 plexus_dispatch::Programs::load(&dir.join("locus.json"))?,
-            ),
+            )
+            .with_conversation_key(seed),
             desktop: plexus_desktop::Policy::new(dir),
             book,
             chat,
@@ -172,8 +176,11 @@ impl Host {
                 && (!self.providers.enabled()
                     || s.permit.provider_peers.is_empty()
                     || v["roster"].as_str() == Some(self.roster.as_str()))
+                && (!s.permit.harness_history
+                    || v["computer_roster"].as_str().unwrap_or_default() == self.computer_roster)
         });
         self.roster = v["roster"].as_str().unwrap_or_default().to_owned();
+        self.computer_roster = v["computer_roster"].as_str().unwrap_or_default().to_owned();
         self.policy = next;
         for s in &self.scopes {
             let op = s.method.rsplit_once('.').unwrap().0;
@@ -240,8 +247,16 @@ impl Host {
                         == self.roster
                 );
             }
+            if !permit.computer_peers.is_empty() {
+                ensure!(
+                    permit.harness_history
+                        && plexus_permissions::computer::roster_hash(&permit.computer_peers)
+                            == self.computer_roster
+                );
+            }
             permit.operations.retain(|op| {
-                self.modes.contains(op)
+                (self.modes.contains(op)
+                    || (op == "terminal.history" && self.modes.contains("terminal.read")))
                     && self.policy.permits(op, user, browser, host)
                     && op.split('.').next() == workload.split('.').next()
             });

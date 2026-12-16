@@ -354,6 +354,7 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
     for workload in ["paired", "terminal.read"] {
         let permit = Permit {
             harness_history: false,
+            computer_peers: Default::default(),
             provider_peers: Default::default(),
             group: "studio".into(),
             user: "person".into(),
@@ -387,6 +388,7 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
             ("dispatch.catalog", json!({"kind":"check","cwd":dir.path()})),
             ("dispatch.start", json!({"kind":"check","cwd":dir.path()})),
             ("dispatch.send", json!({"id":session.id,"action":{"prompt":"hello"}})),
+            ("dispatch.answer", json!({"id":session.id,"started":session.started,"request":"req","decision":"approve"})),
             ("dispatch.write", json!({"id":session.id,"keys":"eA=="})),
             ("locus.sessions", json!({})),
             ("locus._hash", json!({})),
@@ -502,12 +504,14 @@ async fn private_history_stays_on_the_signed_owners_terminal_channel() {
         ("terminal.read", true, true, true),
         ("paired", false, true, false),
         ("terminal.read", false, true, false),
-        ("paired", true, false, false),
+        ("paired", true, false, true),
+        ("terminal.read", true, false, true),
         ("terminal.read", false, false, false),
         ("desktop.view", true, true, false),
     ] {
         let mut permit = Permit {
             harness_history: owner,
+            computer_peers: Default::default(),
             provider_peers: Default::default(),
             group: "studio".into(),
             user: "person".into(),
@@ -519,6 +523,9 @@ async fn private_history_stays_on_the_signed_owners_terminal_channel() {
         };
         if write {
             permit.operations.insert("terminal.write".into());
+        }
+        if !write {
+            permit.operations.insert("terminal.history".into());
         }
         let nonce = "ae".repeat(32);
         let signed = Delegation::issue(&issuer, permit, nonce.clone()).unwrap();
@@ -533,7 +540,19 @@ async fn private_history_stays_on_the_signed_owners_terminal_channel() {
             allowed.then_some(&json!(true))
         );
         let list = json!({"agent":"claude","limit":10});
+        if !allowed || !write {
+            for (method, args) in [
+                ("dispatch.adopt", json!({"reference":known})),
+                ("dispatch.assign", json!({"id":"stale","started":1,"nonce":"forged"})),
+                ("dispatch.submit", json!({"turn":"forged","text":"hello"})),
+                ("dispatch.replicate", json!({"proof":"forged"})),
+            ] {
+                let error = conn.call(method, args).await.unwrap_err();
+                assert_eq!(error.code(), Some("forbidden"), "{workload} {method}");
+            }
+        }
         if allowed {
+            assert_eq!(read(&conn, "dispatch.threads").await, json!([]));
             let raw = conn.call("dispatch.history", list).await.unwrap();
             let page: Value = serde_json::from_str(raw.get()).unwrap();
             assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
@@ -554,6 +573,9 @@ async fn private_history_stays_on_the_signed_owners_terminal_channel() {
             assert!(!known.is_empty());
             for (method, args) in [
                 ("dispatch.history", list),
+                ("dispatch.threads", json!({})),
+                ("dispatch.thread", json!({"conversation":"stale","limit":10})),
+                ("dispatch.delivery", json!({"turn":"stale"})),
                 (
                     "dispatch.conversation",
                     json!({"reference":known,"limit":10}),

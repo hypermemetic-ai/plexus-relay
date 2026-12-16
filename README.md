@@ -25,12 +25,28 @@ from that page's cursor. Pass the last applied offset to reconnect. Use
 terminal keys.
 
 The machine-key owner listener can read native harness history. An App2
-connection also needs a current signed ownership decision and both terminal
-permissions. The private access response advertises this as `canReadHistory`.
-App2 calls `dispatch.history` on the selected computer, then
-`dispatch.conversation` with a reference from that list. These methods
-return saved user and assistant messages without sending a prompt or
-launching a process. Shared terminal access alone excludes these calls.
+connection needs terminal read and a current signed `harness_history`
+decision for the owner of the group and registered computer. The private
+access response advertises this as `canReadHistory`. A read-only owner needs
+an explicit `terminal.history` grant. Existing owner-writers keep access
+until a history policy is set. Setting that policy retires earlier sessions.
+Input, continuation and replication require separate write access.
+
+App2 calls `dispatch.history` on each reachable authorized computer, then
+`dispatch.conversation` with a reference from that list. Reading starts
+no process. Only an explicit `dispatch.adopt` can continue an eligible
+native session. `dispatch.threads` and `dispatch.thread` expose the local
+fragments of a durable conversation. The browser merges permitted sources
+and carries signed assignment receipts between computers. A peer's copy
+grants no access to the original text, terminal or execution authority.
+The issuer signs `computer_peers` separately from `provider_peers`. A
+registration change retires dependent sessions.
+
+Use [Dispatch's conversation protocol](../agent-terminal/README.md#continuing-a-conversation-across-computers)
+for a reviewed handoff. Assign and submit on the selected session, then
+query `dispatch.delivery` there if the acknowledgement is lost. Keep
+uncertain drafts on that destination. An offline computer's history needs
+that computer to reconnect before App2 can read it.
 
 The owner CLI checks the Dispatch interface hash at connection time.
 Paired browsers use the Echo handshake and bind the generated terminal
@@ -179,6 +195,14 @@ route before launch. No message is replayed.
 Set `"restart_agents": false` alongside `"remember_agents": true` in the
 program list for manual resume only. Stopping an agent explicitly clears
 its restart marker. Older sessions without a marker stay manual.
+
+Dispatch keeps durable public turns and delivery state in the private
+`dispatch-conversations` directory beside `locus.json`. With
+`remember_agents` disabled, only explicit conversation assignments and
+native continuations retain manual-only owner resume handles there.
+Ordinary launches and terminal input do not enable automatic restart.
+Adopted private sessions require the original owner's live history and
+write authorization before they can resume.
 
 After the outer channel opens, both sides authenticate the other sender
 against the paired roster. They establish fresh, independent two-party MLS

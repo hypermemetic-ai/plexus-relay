@@ -69,6 +69,7 @@ pub async fn run() -> io::Result<()> {
             let v: Value = serde_json::from_str(raw.get()).map_err(|_| denied())?;
             let permit = Permit {
                 harness_history: false,
+                computer_peers: Default::default(),
                 provider_peers: Default::default(),
                 group: format!("check/{name}"),
                 host: pin.into(),

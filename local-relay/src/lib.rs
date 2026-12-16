@@ -57,13 +57,13 @@ impl Device {
     }
 }
 
-type Mount = Box<dyn Fn(&Device, &mut Server) + Send + Sync>;
+type Mount = Arc<dyn Fn(&Device, &mut Server) + Send + Sync>;
 
 fn authorized_service(
     allowed: impl Fn(&Device) -> bool + Send + Sync + 'static,
     mount: impl Fn(Device, &mut Server) + Send + Sync + 'static,
 ) -> Mount {
-    Box::new(move |device, server| {
+    Arc::new(move |device, server| {
         if allowed(device) {
             mount(device.clone(), server);
         }
@@ -382,6 +382,13 @@ impl Locus {
     pub fn shared_terminal(&self) -> Dispatch {
         self.terminal.clone()
     }
+
+    /// The existing machine identity signs conversation assignments inside
+    /// Dispatch. Signing alone confers no permission to read or send.
+    pub fn with_conversation_key(mut self, seed: [u8; 32]) -> Self {
+        self.terminal = self.terminal.with_conversation_key(seed);
+        self
+    }
     pub fn owner_server(&self) -> Arc<Server> {
         let mut server = Server::new();
         devices::serve(
@@ -526,23 +533,24 @@ pub(crate) fn serve_device(
     let writer = device.clone();
     let terminal = terminal.clone();
     let provision = group.providers.session();
-    let server = echo_activation::session_server(
-        terminal
-            .with_write_access(move || writer.can_write())
-            .with_harness_history(remote.is_some()),
-        provision.clone(),
-        Some(context),
-        |server| {
-            for service in services {
-                service(&device, server);
-            }
-        },
-    );
+    let services = services.to_vec();
     Some(async move {
         let _lifetime = lifetime;
         let Some(remote) = remote else {
             #[cfg(test)]
-            return server.serve_as(link.channel, Caller::new(principal)).await;
+            {
+                let server = echo_activation::session_server(
+                    terminal.with_write_access(move || writer.can_write()).with_harness_history(false),
+                    provision,
+                    Some(context),
+                    |server| {
+                        for service in services {
+                            service(&device, server);
+                        }
+                    },
+                );
+                return server.serve_as(link.channel, Caller::new(principal)).await;
+            }
             #[cfg(not(test))]
             return Err(io::Error::other("missing policy issuer"));
         };
@@ -552,9 +560,7 @@ pub(crate) fn serve_device(
         let mut label = [0; 16];
         getrandom::fill(&mut label).map_err(|_| io::Error::other("random source"))?;
         let trace = hex::encode(label);
-        let permit = remote
-            .check(&principal, &trace, group.providers.enabled())
-            .await?;
+        let permit = remote.check(&principal, &trace, group.providers.enabled()).await?;
         let local = device_access::writable(&group, &principal)
             .ok_or_else(|| io::Error::other("no local admission"))?;
         let mut effective = permit.clone();
@@ -570,19 +576,24 @@ pub(crate) fn serve_device(
             let (wire, session, pump) =
                 plexus_mls::paired::accept(link.channel, &principal, &permit.host, &permit.group)
                     .await?;
-            let mut server = server;
-            provision.admit(effective.clone(), lease.clone());
-            if effective.operations.contains("terminal.read")
-                && effective.operations.contains("terminal.write")
-            {
-                let access = lease.clone();
-                let scope = device.clone();
-                provision
-                    .bind(&terminal)
-                    .with_write_access(move || access.live() && scope.can_write())
-                    .restore_agents()
-                    .await;
+            let write = effective.operations.contains("terminal.read")
+                && effective.operations.contains("terminal.write");
+            let access = lease.clone();
+            let scoped = computer::history_mount(&terminal, &effective, "paired", lease.clone())
+                .with_write_access(move || write && access.live() && writer.can_write());
+            if !group.providers.enabled() {
+                effective.provider_peers.clear();
             }
+            provision.admit(effective.clone(), lease.clone());
+            if write { provision.bind(&scoped).restore_agents().await; }
+            let mut server = echo_activation::session_server(
+                scoped, provision, Some(context),
+                |server| {
+                    for service in services {
+                        service(&device, server);
+                    }
+                },
+            );
             computer::gate(
                 Arc::get_mut(&mut server).ok_or_else(|| io::Error::other("shared server"))?,
                 &terminal,
@@ -601,10 +612,7 @@ pub(crate) fn serve_device(
             loop {
                 sleep(Duration::from_millis(850)).await;
                 if device_access::writable(&group, &principal) != Some(local)
-                    || remote
-                        .check(&principal, &trace, group.providers.enabled())
-                        .await?
-                        != permit
+                    || remote.check(&principal, &trace, group.providers.enabled()).await? != permit
                 {
                     return Err(io::Error::other("computer permissions changed"));
                 }

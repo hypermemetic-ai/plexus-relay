@@ -355,7 +355,7 @@ pub async fn serve(
     }
     let owner = host.account(dir).await?;
     let _agents = super::terminal_cli::own_agents(dir)?;
-    let mut local = Locus::open(dir, &me, pin, &owner, name)?;
+    let mut local = Locus::open(dir, &me, pin, &owner, name)?.with_conversation_key(seed);
     if let Some(control) = desktop {
         local = local.with_paired_desktop(control);
     }

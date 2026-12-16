@@ -496,6 +496,7 @@ fn permit_for_group() -> Permit {
         host: principal(42),
         generation: "demo".into(),
         revision: 4,
+        computer_peers: Default::default(),
         provider_peers: Default::default(),
         harness_history: false,
         operations: ["terminal.read".into(), "terminal.write".into()].into(),

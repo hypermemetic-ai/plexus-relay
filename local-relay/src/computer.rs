@@ -69,10 +69,37 @@ fn terminal_writer(permit: &Permit, workload: &str) -> bool {
         && permit.operations.contains("terminal.write")
 }
 
+/// Bind the signed owner, registration and peer roster before stripping
+/// provisioning capabilities on a computer with no provider service.
+fn history_reader(permit: &Permit, workload: &str) -> bool {
+    matches!(workload, "paired" | "terminal.read") && permit.can_read_history()
+}
+
+pub(crate) fn history_mount(
+    terminal: &Dispatch,
+    permit: &Permit,
+    workload: &str,
+    lease: plexus::PeerLease,
+) -> Dispatch {
+    if !history_reader(permit, workload) {
+        return terminal.with_harness_history(false);
+    }
+    terminal
+        .with_harness_history(true)
+        .with_history_read_access(move || lease.live())
+        .with_conversation_scope(
+            &permit.group,
+            &permit.user,
+            &permit.host,
+            &permit.generation,
+            permit.computer_peers.clone(),
+        )
+}
+
 fn access(permit: &Permit, workload: &str, terminal: &Dispatch) -> serde_json::Value {
     let write = terminal_writer(permit, workload);
     let mut reply = json!({"canWrite":write});
-    if write && permit.harness_history {
+    if history_reader(permit, workload) {
         reply["canReadHistory"] = json!(true);
     }
     if write && !permit.provider_peers.is_empty() {
@@ -157,22 +184,18 @@ pub fn admitted_server(
                 .session(permit.browser.clone(), closed, move || Some(control))
         });
     let providers = profiles.session();
+    let history = history_mount(&terminal, &permit, &workload, lease.clone());
     let mut permit = permit;
     if !profiles.enabled() {
         permit.provider_peers.clear();
     }
     providers.admit(permit.clone(), lease.clone());
     let access = lease.clone();
-    let scoped = terminal
-        .with_write_access(move || write && access.live())
-        .with_harness_history(permit.harness_history);
+    let scoped = history.with_write_access(move || write && access.live());
     let recovery = providers.bind(&scoped);
-    let server = crate::echo_activation::session_server(
-        scoped,
-        providers,
-        ctx,
-        |s| gate(s, &terminal, permit, workload, session, lease, reporter),
-    );
+    let server = crate::echo_activation::session_server(scoped, providers, ctx, |s| {
+        gate(s, &terminal, permit, workload, session, lease, reporter)
+    });
     (server, recovery)
 }
 
@@ -185,6 +208,7 @@ mod tests {
         let terminal = Dispatch::default();
         let mut permit = Permit {
             harness_history: false,
+            computer_peers: Default::default(),
             provider_peers: Default::default(),
             group: "studio".into(),
             user: "ada".into(),
