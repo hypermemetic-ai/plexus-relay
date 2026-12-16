@@ -191,7 +191,7 @@ export async function openLocal(
     streamWindow(method, taken, largest) {
       // PTY output chunks are bounded at the source. Start prefetching as
       // soon as its first screen or replay record has been consumed.
-      if (!windowed || (method !== "dispatch.watch" && method !== "locus.watch" && taken < 4)) return 1;
+      if (!windowed || (method !== "dispatch.watch" && taken < 4)) return 1;
       return Math.max(1, Math.min(256, Math.floor(fragmentLimit / largest)));
     },
     receive(on) { receive = frame => inner.receive(frame, on); },

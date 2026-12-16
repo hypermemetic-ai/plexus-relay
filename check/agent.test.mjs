@@ -38,7 +38,7 @@ test("Axon controls a private editor and honors human supervision",{timeout:5500
   await cli("enroll","studio",...endpoint.split(" "));
   await cli("enroll","intruder",...endpoint.split(" "));
   await assert.rejects(cli("intruder","desktop","snapshot"));
-  for (const name of ["dispatch","locus"]) await assert.rejects(cli("studio",name,"sessions"));
+  await assert.rejects(cli("studio","dispatch","sessions"));
   await assert.rejects(cli("studio","desktop","supervise","--action","status","--expected","none"));
   const [session,replies]=proc(axon,["session","studio"]);
   const call=async(...words)=>{

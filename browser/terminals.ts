@@ -1,21 +1,12 @@
 import { DispatchClient } from "./dispatch.plexus.ts";
 import { type Connection, each } from "./plexus-rt.ts";
 
-// Older computers reject an unknown method before route lookup. Choose a
-// mount from this authenticated channel's access reply before issuing calls.
-// Never retry a failed bind, a denied operation or a write on another route.
+// Watch-only access still permits a read-only session. The host authorizes each call.
 export async function bindTerminals(connection: Connection, access: unknown) {
   if (!access || typeof access !== "object" || !("canWrite" in access) || typeof access.canWrite !== "boolean") {
     throw new Error("Invalid computer access reply");
   }
-  if ("dispatch" in access) {
-    if (access.dispatch !== DispatchClient.interface) throw new Error("Incompatible Dispatch interface");
-    return new Terminals(connection).bind();
-  }
-  // Before the rename, exactly this interface had the same wire arguments
-  // and results. Only the mount and the error type name changed.
-  if (await connection.call("locus._hash", {}) !== "fcf27c9ab423279a") throw new Error("Incompatible legacy terminal interface");
-  return new Terminals(connection, "locus");
+  return new Terminals(connection).bind();
 }
 
 export class Terminals extends DispatchClient {

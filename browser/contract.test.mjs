@@ -77,67 +77,74 @@ test("a sustained stream replenishes at a quarter without exceeding the reader's
   assert.deepEqual(await observe(1, 2), [1, 1]);
 });
 
-// The old host refuses unknown methods at admission. Choose its pinned
-// interface from computer.access without probing another namespace on error.
-test("Dispatch and the supported legacy mount deliver one typed stream and cancel it", async () => {
+test("Dispatch binds once, streams typed events, cancels, and never repeats a write", async () => {
   const { DispatchClient } = await import("./dist/dispatch.plexus.js");
   const { bindTerminals } = await import("./dist/terminals.js");
-  const legacy = JSON.parse(readFileSync(join(root, "../local-relay/ir/locus.json"), "utf8"));
-  for (const mount of ["dispatch", "locus"]) {
-    const current = mount === "dispatch";
-    const access = current ? {canWrite:true, dispatch:DispatchClient.interface} : {canWrite:true};
-    const calls = [];
-    let cancelled = false;
-    const terms = await bindTerminals({
-      async call(method, params) {
-        calls.push(method);
-        if (method === mount + "._hash") return current ? DispatchClient.interface : legacy.hash;
-        if (method === mount + ".start") return {id:"x", kind:params.kind, started:1};
-        if (method === mount + ".write") throw new Error("ack lost");
-        assert.fail(method);
-      },
-      async *stream(method, params) {
-        calls.push(method);
-        assert.deepEqual(params, {id:"x", after:7});
-        try {
-          yield {session:"x", offset:8, time:1, agent:"codex", kind:"text", data:{text:"ready"}};
-        } finally {
-          cancelled = true;
-        }
-      },
-    }, access);
-    const session = await terms.start("codex", "/project");
-    assert.equal(session.started, 1n);
-    const stream = terms.events(session.id, 7n)[Symbol.asyncIterator]();
-    const {value} = await stream.next();
-    assert.equal(value.offset, 8n);
-    assert.equal(JSON.parse(value.data).text, "ready");
-    await stream.return();
-    assert.ok(cancelled);
-    await assert.rejects(terms.write(session.id, new Uint8Array([13])), /ack lost/);
-    assert.deepEqual(calls, ["_hash", "start", "events", "write"].map(name => mount + "." + name));
-  }
+  const calls = [];
+  let cancelled = false;
+  const terms = await bindTerminals({
+    async call(method, params) {
+      calls.push(method);
+      if (method === "dispatch._hash") return DispatchClient.interface;
+      if (method === "dispatch.start") return {id:"x", kind:params.kind, started:1};
+      if (method === "dispatch.write") throw new Error("ack lost");
+      assert.fail(method);
+    },
+    async *stream(method, params) {
+      calls.push(method);
+      assert.deepEqual(params, {id:"x", after:7});
+      try {
+        yield {session:"x", offset:8, time:1, agent:"codex", kind:"text", data:{text:"ready"}};
+      } finally {
+        cancelled = true;
+      }
+    },
+  }, {canWrite:true});
+  const session = await terms.start("codex", "/project");
+  assert.equal(session.started, 1n);
+  const stream = terms.events(session.id, 7n)[Symbol.asyncIterator]();
+  const {value} = await stream.next();
+  assert.equal(value.offset, 8n);
+  assert.equal(JSON.parse(value.data).text, "ready");
+  await stream.return();
+  assert.ok(cancelled);
+  await assert.rejects(terms.write(session.id, new Uint8Array([13])), /ack lost/);
+  assert.deepEqual(calls, ["dispatch._hash", "dispatch.start", "dispatch.events", "dispatch.write"]);
 });
 
-test("a denied or incompatible bind cannot switch terminal mounts", async () => {
+test("read-only access can list sessions and a denied write stays denied", async () => {
   const { DispatchClient } = await import("./dist/dispatch.plexus.js");
   const { bindTerminals } = await import("./dist/terminals.js");
-  for (const access of [null, {}, {canWrite:true, dispatch:null}, {canWrite:true, dispatch:"unknown"}]) {
-    await assert.rejects(bindTerminals({call:assert.fail}, access), /Invalid computer access|Incompatible Dispatch/);
+  const calls = [];
+  const terms = await bindTerminals({
+    async call(method) {
+      calls.push(method);
+      if (method === "dispatch._hash") return DispatchClient.interface;
+      if (method === "dispatch.sessions") return [{id:"x", started:1}];
+      if (method === "dispatch.write") throw new Error("forbidden");
+      assert.fail(method);
+    },
+  }, {canWrite:false});
+  const [session] = await terms.sessions();
+  assert.equal(session.id, "x");
+  await assert.rejects(terms.write(session.id, new Uint8Array([13])), /forbidden/);
+  assert.deepEqual(calls, ["dispatch._hash", "dispatch.sessions", "dispatch.write"]);
+});
+
+test("malformed access, an older host without Dispatch, a denial or a mismatch stops the bind", async () => {
+  const { bindTerminals } = await import("./dist/terminals.js");
+  for (const access of [null, {}, {canWrite:"yes"}]) {
+    await assert.rejects(bindTerminals({call:assert.fail}, access), /Invalid computer access/);
   }
-  for (const [mount, access] of [
-    ["dispatch", {canWrite:false, dispatch:DispatchClient.interface}],
-    ["locus", {canWrite:false}],
-  ]) {
-    for (const outcome of ["wrong hash", "forbidden", "not-found"]) {
-      const calls = [];
-      const connection = {async call(method) {
-        calls.push(method);
-        if (outcome === "wrong hash") return "different";
-        throw Object.assign(new Error(outcome), {code:outcome});
-      }};
-      await assert.rejects(bindTerminals(connection, access));
-      assert.deepEqual(calls, [mount + "._hash"]);
-    }
+  for (const outcome of ["not-found", "forbidden", "wrong hash"]) {
+    const calls = [];
+    const connection = {async call(method) {
+      calls.push(method);
+      if (outcome === "wrong hash") return "different";
+      throw Object.assign(new Error(outcome), {code:outcome});
+    }};
+    await assert.rejects(bindTerminals(connection, {canWrite:true}),
+      outcome === "wrong hash" ? /dispatch serves interface different/ : {code:outcome});
+    assert.deepEqual(calls, ["dispatch._hash"]);
   }
 });
