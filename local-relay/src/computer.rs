@@ -2,23 +2,51 @@
 //! session. The connection ends if a renewal is missed or policy changes.
 use plexus::{Connection, Server};
 use plexus_permissions::computer::{Delegation, Permit};
+use plexus_permissions::receipt::Receipt;
 use serde_json::json;
 use std::{io, time::Duration};
+use tokio::sync::mpsc;
 
 pub(crate) struct Remote {
     pub door: Connection,
     pub identity: [String; 4],
 }
 impl Remote {
-    pub async fn check(&self, browser: &str) -> io::Result<Permit> {
+    // The reporter can fall behind or disconnect without tying up MLS
+    // dispatch. The issuer validates each receipt against the current host,
+    // registration and session before admitting it to personal history.
+    pub fn reporter(&self) -> mpsc::Sender<Receipt> {
+        let door = self.door.clone();
+        let (tx, mut rx) = mpsc::channel(512);
+        tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(32);
+            while rx.recv_many(&mut batch, 32).await != 0 {
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    door.call("computer.audit", &batch),
+                )
+                .await
+                {
+                    Ok(Ok(_)) => (),
+                    _ => eprintln!("Locus audit batch was not accepted"),
+                }
+                batch.clear();
+            }
+        });
+        tx
+    }
+
+    pub async fn check(&self, browser: &str, trace: &str) -> io::Result<Permit> {
         let [issuer, host, user, _] = &self.identity;
         let mut random = [0u8; 32];
         getrandom::fill(&mut random).map_err(|_| io::Error::other("random source"))?;
         let nonce = hex::encode(random);
         let raw = tokio::time::timeout(
             Duration::from_secs(3),
-            self.door
-                .call("computer.permit", json!({"browser":browser,"nonce":nonce})),
+            self.door.call(
+                "computer.permit",
+                json!({"browser":browser,"nonce":nonce,"audit":trace}),
+            ),
         )
         .await?
         .map_err(io::Error::other)?;
@@ -51,9 +79,14 @@ pub fn gate(
     workload: String,
     session: String,
     lease: plexus::PeerLease,
+    reporter: Option<(String, mpsc::Sender<Receipt>)>,
 ) {
     // Return only this browser's effective modes, inside its private channel.
-    let reply = access(&permit, &workload, terminal);
+    let mut reply = access(&permit, &workload, terminal);
+    if let Some((trace, tx)) = reporter {
+        reply["trace"] = json!(trace);
+        server.audit_calls(move |call| Receipt::watch(&trace, call, tx.clone()));
+    }
     server.method("computer.access", move |_| {
         let value = plexus::raw(&reply);
         async move { value }
@@ -76,6 +109,7 @@ pub fn server(
     terminal: agent_terminal::AgentTerminal,
     desktop: plexus_desktop::Policy,
     closed: tokio::sync::watch::Receiver<()>,
+    reporter: Option<(String, mpsc::Sender<Receipt>)>,
 ) -> std::sync::Arc<Server> {
     let write = permit.operations.contains("terminal.write");
     let control = permit.operations.contains("desktop.control");
@@ -86,7 +120,7 @@ pub fn server(
                 .session(permit.browser.clone(), closed, move || Some(control))
         });
     crate::echo_activation::session_server(terminal.with_write_access(move || write), ctx, |s| {
-        gate(s, &terminal, permit, workload, session, lease)
+        gate(s, &terminal, permit, workload, session, lease, reporter)
     })
 }
 

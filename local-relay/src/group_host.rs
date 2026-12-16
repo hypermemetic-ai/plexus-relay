@@ -64,6 +64,8 @@ struct Host {
     prefix: String,
     chat: bool,
     sessions: HashMap<String, Session>,
+    reports: tokio::sync::mpsc::Sender<plexus_permissions::receipt::Receipt>,
+    events: tokio::sync::mpsc::Receiver<plexus_permissions::receipt::Receipt>,
 }
 fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
@@ -135,7 +137,10 @@ impl Host {
             }
         })
         .map_err(|_| anyhow::anyhow!("book"))?;
+        let (reports, events) = tokio::sync::mpsc::channel(512);
         Ok(Self {
+            reports,
+            events,
             seed,
             scopes,
             issuer,
@@ -286,6 +291,10 @@ impl Host {
                 self.terminal.clone(),
                 self.desktop.clone(),
                 closed,
+                v["audit"]
+                    .as_str()
+                    .filter(|s| plexus_permissions::receipt::trace_id(s))
+                    .map(|s| (s.to_owned(), self.reports.clone())),
             );
             let run = server.serve_as(wire, Caller::new(browser));
             let task = tokio::spawn(async move {
@@ -533,7 +542,15 @@ pub async fn serve(
         match msg? {
         Message::Text(t)=>{last=std::time::Instant::now();
         let v:Value=serde_json::from_str(&t)?;
-        let result=match h.request(&v).await{Ok(data)=>json!({"ok":data}),Err(_) if v["op"]=="policy"=>bail!("invalid policy"),Err(_)=>json!({"denied":true})};
+        let mut result=match h.request(&v).await{Ok(data)=>json!({"ok":data}),Err(_) if v["op"]=="policy"=>bail!("invalid policy"),Err(_)=>json!({"denied":true})};
+        // Heartbeats drain the last batch even when the private connection
+        // is quiet. App2 consumes this field before replying to a browser.
+        let mut batch = Vec::new();
+        while batch.len() < 32 {
+            let Ok(r) = h.events.try_recv() else { break };
+            batch.push(r);
+        }
+        if !batch.is_empty() { result["audit"] = json!(batch); }
         timeout(Duration::from_secs(10),ws.send(Message::text(result.to_string()))).await??;
         },
         Message::Close(_)=>bail!("disconnected"),
