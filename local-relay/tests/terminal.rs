@@ -312,7 +312,7 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
     .await;
     let cwd = dir.path().display().to_string();
     let session = Dispatch::client(owner)
-        .start("check".into(), cwd, None, None, None)
+        .start("check".into(), cwd, None, None, None, None)
         .await
         .unwrap();
     assert_eq!(
@@ -370,6 +370,7 @@ async fn dispatch_is_the_only_terminal_and_readers_share_the_owner_session() {
         assert!(serde_json::from_str::<Value>(frame.get()).unwrap()["screen"].is_object());
         drop(frames);
         for (method, args) in [
+            ("dispatch.catalog", json!({"kind":"check","cwd":dir.path()})),
             ("dispatch.start", json!({"kind":"check","cwd":dir.path()})),
             ("dispatch.write", json!({"id":session.id,"keys":"eA=="})),
             ("locus.sessions", json!({})),

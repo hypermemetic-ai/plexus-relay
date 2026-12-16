@@ -86,7 +86,15 @@ test("Dispatch binds once, streams typed events, cancels, and never repeats a wr
     async call(method, params) {
       calls.push(method);
       if (method === "dispatch._hash") return DispatchClient.interface;
-      if (method === "dispatch.start") return {id:"x", kind:params.kind, started:1};
+      if (method === "dispatch.catalog") {
+        assert.deepEqual(params, {kind:"codex",cwd:"/project"});
+        return {models:[{id:"test",label:"Test",efforts:["high"]}],efforts:[],modes:["plan"],
+          commands:[{name:"$check",description:"Check tests",kind:"skill"}]};
+      }
+      if (method === "dispatch.start") {
+        assert.deepEqual(params.options,{model:"test",effort:"high",mode:"plan"});
+        return {id:"x", kind:params.kind, started:1, options:params.options};
+      }
       if (method === "dispatch.write") throw new Error("ack lost");
       assert.fail(method);
     },
@@ -94,22 +102,57 @@ test("Dispatch binds once, streams typed events, cancels, and never repeats a wr
       calls.push(method);
       assert.deepEqual(params, {id:"x", after:7});
       try {
-        yield {session:"x", offset:8, time:1, agent:"codex", kind:"text", data:{text:"ready"}};
+        const origin = {session:"x", time:1, agent:"codex", turn:"t", item:"m"};
+        yield {...origin, offset:8, response:{"text.delta":{text:"ready"}}};
+        yield {...origin, offset:9, response:{"codex.plan":{steps:[{step:"Verify",status:"inProgress"}]}}};
+        yield {...origin, offset:10, response:{native:{name:"custom.note",data:{title:"Review",index:2}}}};
+        yield {...origin, offset:11, response:{tokens:{usage:{input:2,output:3,"cache-read":4,"cache-write":5}}}};
+        yield {...origin, offset:12, response:{"claude.rate_limit":{status:"allowed","resets-at":123}},agent:"claude"};
       } finally {
         cancelled = true;
       }
     },
   }, {canWrite:true});
-  const session = await terms.start("codex", "/project");
+  const catalog = await terms.catalog("codex", "/project");
+  assert.equal(catalog.commands[0].name, "$check");
+  const options = {model:catalog.models[0].id, effort:catalog.models[0].efforts[0], mode:catalog.modes[0]};
+  const session = await terms.start("codex", "/project", undefined, undefined, undefined, options);
   assert.equal(session.started, 1n);
+  assert.deepEqual(session.options,options);
   const stream = terms.events(session.id, 7n)[Symbol.asyncIterator]();
   const {value} = await stream.next();
   assert.equal(value.offset, 8n);
-  assert.equal(JSON.parse(value.data).text, "ready");
+  assert.equal(value.turn, "t");
+  assert.deepEqual(value.response, {tag:"text-delta", val:{text:"ready"}});
+  const next = async () => (await stream.next()).value.response;
+  const plan = await next();
+  assert.equal(plan.tag,"codex-plan");
+  assert.equal(plan.val.steps[0].status,"inProgress");
+  const custom = await next();
+  assert.equal(custom.tag,"native");
+  assert.equal(custom.val.name,"custom.note");
+  assert.deepEqual(JSON.parse(custom.val.data),{title:"Review",index:2});
+  assert.equal((await next()).val.usage.cacheRead,4n);
+  assert.equal((await next()).val.resetsAt,123n);
   await stream.return();
   assert.ok(cancelled);
   await assert.rejects(terms.write(session.id, new Uint8Array([13])), /ack lost/);
-  assert.deepEqual(calls, ["dispatch._hash", "dispatch.start", "dispatch.events", "dispatch.write"]);
+  assert.deepEqual(calls, ["dispatch._hash", "dispatch.catalog", "dispatch.start", "dispatch.events", "dispatch.write"]);
+});
+
+test("Dispatch exposes all shared agent responses with distinct provider extensions", async () => {
+  const {dispatchIr} = await import("./dist/dispatch.plexus.js");
+  const declarations = dispatchIr.types.find(t => t.name === "agent-response").variant;
+  const shared = [
+    "session.started","run.ended","turn.started","turn.parked","turn.terminal","user.message",
+    "text.delta","thinking.delta","message","tool.call","tool.result","tokens","input.requested",
+    "input.resolved","input.rerouted","input.outcome_unknown","subagent.started","subagent.progress",
+    "subagent.ended","task.started","task.ended","native",
+  ];
+  const extensions = ["codex.diff","codex.plan","codex.goal","claude.status","claude.rate_limit","claude.compact","gap"];
+  const wires = declarations.map(d => d.wire ?? d.name);
+  assert.deepEqual(wires.slice().sort(), [...shared,...extensions].sort());
+  assert.equal(new Set(declarations.map(d=>d.name)).size,wires.length);
 });
 
 test("read-only access can list sessions and a denied write stays denied", async () => {

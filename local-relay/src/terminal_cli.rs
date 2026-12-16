@@ -132,7 +132,7 @@ mod interactive {
             .to_str()
             .ok_or_else(|| io::Error::other("cwd is not UTF-8"))?;
         let session = client
-            .start(kind.to_owned(), cwd.to_owned(), None, cols, rows)
+            .start(kind.to_owned(), cwd.to_owned(), None, cols, rows, None)
             .await
             .map_err(io::Error::other)?;
         eprintln!("session {}", session.id);
