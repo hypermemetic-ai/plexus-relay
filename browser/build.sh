@@ -2,10 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 root=$(cd .. && pwd)
-repos=$(cd ../../.. && pwd)
 mls=${MLS_ROOT:-"$root/../plexus-transport/crates/plexus-transport-mls"}
 runtime=${PLEXUS_RT:-"$root/../plexus-rt"}
-host=${PLEXUS_UI:-"$repos/plexus-ui-LAYERS-39"}
+host=${PLEXUS_UI:-"$root/../plexus-ui-native"}
 bindgen=${WASM_BINDGEN:-"$HOME/.cache/plexus-tools/wasm-bindgen-0.2.130/bin/wasm-bindgen"}
 export CARGO_TARGET_DIR="${RELAY_BUILD_TARGET:-$root/target}"
 mkdir -p build/pkg dist/pkg
