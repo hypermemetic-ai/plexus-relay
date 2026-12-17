@@ -1,25 +1,26 @@
-# simple-relay
+# plexus-relay
 
 A standalone Plexus service keeps an inbox and an outbox of opaque bytes for each accepted destination. The machine and browser are members of an MLS group. The locus serves `SimpleInbox` over a mutually pinned TLS connection, opens incoming private messages and serves a second Plexus connection to its paired browser. The application's public tree mounts the relay at `simple_relay`. Plexus names the generated interface `simple-relay`.
 
 ## Build the four source packages
 
-Check out both repositories in the same parent directory. You need access to
-the private relay repository. On Linux, these commands build the relay,
-desktop library, locus executables and MLS transport.
+Check out both public repositories in the same parent directory. This
+`LSHIP-2/relay-source` snapshot includes `plexus-desktop` and `plexus-locus` in
+the relay workspace. On Linux, these commands build the four packages and run
+the workspace library and MLS tests.
 
 ```sh
-git clone --single-branch --branch LSHIP-2/relay-source https://github.com/hypermemetic-ai/simple-relay.git
+git clone --single-branch --branch LSHIP-2/relay-source https://github.com/hypermemetic-ai/plexus-relay.git
 git clone --single-branch --branch LSHIP-2/relay-source https://github.com/hypermemetic-ai/plexus.git
-cargo build --locked --workspace --manifest-path simple-relay/Cargo.toml
-cargo test --locked --workspace --lib --manifest-path simple-relay/Cargo.toml
+cargo build --locked --workspace --manifest-path plexus-relay/Cargo.toml
+cargo test --locked --workspace --lib --manifest-path plexus-relay/Cargo.toml
 cargo test --locked --manifest-path plexus/mls/Cargo.toml
 ```
 
-These four crates use local paths between the two checkouts and have Cargo
-publication disabled. Cargo fetches the other Plexus dependencies, including
-`plexus-dispatch`, at their exact release candidate versions. The browser and
-Axon examples below have additional prerequisites.
+Keep the directory names `plexus-relay` and `plexus` so the local dependencies
+resolve. The server executable remains `simple-relay`. Cargo publication is
+disabled for all four crates. Cargo fetches the other Plexus dependencies,
+including `plexus-dispatch`, at their exact release candidate versions.
 
 ## What runs where
 
@@ -64,7 +65,7 @@ The service is the crate's default feature `server`: the SQLite store, the door'
 
 ## Try pairing and Echo
 
-From this checkout run the owner check. It builds both programs and the generated browser client and exercises them in headless Chromium with a virtual authenticator. The bare localhost document is the test fixture. The test sign-in is confined to a debug example.
+The browser check requires the development workspace with Cargo examples enabled and the sibling sources listed in `browser/build.sh`. This source snapshot disables those example targets. It builds both programs and the generated browser client and exercises them in headless Chromium with a virtual authenticator. The bare localhost document is the test fixture. The test sign-in is confined to a debug example.
 
 ```sh
 ./check/run.sh
@@ -283,7 +284,7 @@ Use the `key:…` identifier printed by `relay devices`; the `mls:…` name an e
 
 ## Axon walkthrough
 
-Run these commands in `simple-relay/` with the supplied Plexus checkouts beside it. Build the LLINK-9 version of Axon for its keyed-child syntax.
+Run these commands in `plexus-relay/` with the supplied Plexus checkouts beside it. Build the LLINK-9 version of Axon for its keyed-child syntax.
 
 ```sh
 cargo build --locked --workspace --target-dir target

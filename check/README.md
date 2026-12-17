@@ -1,6 +1,8 @@
 # Check the loopback relay
 
-Run `./check/run.sh` from this checkout with Node 24, Chromium, the Rust wasm32-unknown-unknown target and the sibling worktrees required by `browser/build.sh`. The browser lockfile pins Playwright Core. Set `PLAYWRIGHT_MODULE` to use an alternative installed Playwright module. Set `CHROMIUM` to the headless Chromium executable to select a specific installation. The script builds the binaries, generates the client, tests the renamed method and runs Chromium on a bare localhost document. It creates a disposable private directory for each scenario.
+For the `LSHIP-2/relay-source` snapshot, follow the [source build and test instructions](../README.md#build-the-four-source-packages). The historical runs below record the original package names. The current Cargo packages are `plexus-relay` and `plexus-locus`.
+
+The browser check requires the development workspace with Cargo examples enabled. Run `./check/run.sh` from `plexus-relay/` with Node 24, Chromium, the Rust wasm32-unknown-unknown target and the sibling worktrees required by `browser/build.sh`. The browser lockfile pins Playwright Core. Set `PLAYWRIGHT_MODULE` to use an alternative installed Playwright module. Set `CHROMIUM` to the headless Chromium executable to select a specific installation. The script builds the binaries, generates the client, tests the renamed method and runs Chromium on a bare localhost document. It creates a disposable private directory for each scenario.
 
 The service admits a single test person on a loopback WebSocket. Each application payload crosses the generated client, the actual service store, and the local relay's private peer connection. The checker compares both captures of each directional transfer with the bytes of the corresponding database entry. It reads the SQLite files (including WAL sidecars), service stderr including the fixture’s verbose RPC request log, and all Plexus frames captured on both channels after transport decoding. It searches each for twenty unpredictable marks sent by the browser and returned by Echo, in raw, hex, base64 and base64url forms. It also searches for the pairing secret. The deliberate clear control goes through the generated client on the same connection and has to be visible in all three sets of evidence.
 
@@ -103,7 +105,7 @@ The final channel and terminal regression files passed all seven and both tests 
 
 ### Commands for this measurement
 
-Run from `simple-relay/`. The `target/` profile scripts were disposable instrumented copies of the test and its fixture. The acceptance and regression tests in `check/` run directly from the checkout.
+The measurement ran from `simple-relay/` before the repository rename. The `target/` profile scripts were disposable instrumented copies of the test and its fixture. The acceptance and regression tests in `check/` run directly from the checkout.
 
 | Command | Observed result |
 | --- | --- |
