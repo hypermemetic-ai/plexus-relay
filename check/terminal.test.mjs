@@ -154,6 +154,7 @@ test("a late paired page sees the terminal's screen and follows the same output 
       })();
       consume.catch(() => {});
     });
+    if (process.env.RELAY_CHECK_SYNC_DIR) t.diagnostic("MARK start " + process.hrtime.bigint());
     terminal.type("flood");
     await m.page.waitForFunction(() => seen.includes("F:0:"));
     // Each batch releases another burst at the PTY. Both client input and
@@ -168,6 +169,7 @@ test("a late paired page sees the terminal's screen and follows the same output 
       }
     });
     await m.page.waitForFunction(() => /FLOOD-DONE:\d+\r?\n/.test(seen), null, {timeout:60000});
+    if (process.env.RELAY_CHECK_SYNC_DIR) t.diagnostic("MARK liveEnd " + process.hrtime.bigint());
     terminal.type("exit");
     const seen = await m.page.evaluate(async () => { await consume; return seen; });
     const count = Number(seen.match(/FLOOD-DONE:(\d+)/)[1]);
@@ -181,6 +183,7 @@ test("a late paired page sees the terminal's screen and follows the same output 
     assert.equal(terminal.output().slice(terminal.output().indexOf("F:0:")), seen);
 
     // A reconnect can also resume strictly after the saved screen offset.
+    if (process.env.RELAY_CHECK_SYNC_DIR) t.diagnostic("MARK replayBegin " + process.hrtime.bigint());
     const replay = await m.page.evaluate(async offset => {
       let text = "";
       const decoder = new TextDecoder();
@@ -191,6 +194,7 @@ test("a late paired page sees the terminal's screen and follows the same output 
       }
       return text;
     },first.offset);
+    if (process.env.RELAY_CHECK_SYNC_DIR) t.diagnostic("MARK replayEnd " + process.hrtime.bigint());
     assert.equal(replay,seen);
 });
 
@@ -198,6 +202,12 @@ test("unlisted program and folder never start, a watch-only device cannot type, 
   {timeout:100000}, async t => {
     const m = await machine(t);
     await m.connect();
+    // This device has both terminal grants. A retired method must still fail
+    // before it creates a session or passes any input to the child.
+    const retired = (method, params) => m.page.evaluate(([method,params]) =>
+      session.signaling.call(method,params).then(() => "answered", error => error.code),
+      [method,params]);
+    assert.equal(await retired("locus.start", {kind:"demo",cwd:m.cwd}), "forbidden");
     const outside = join(m.dir,"outside");
     await mkdir(outside);
     await symlink(outside, join(m.cwd,"other"));
@@ -211,14 +221,28 @@ test("unlisted program and folder never start, a watch-only device cannot type, 
     const id = await m.page.evaluate(async cwd => (await terms.start("demo",cwd)).id,m.cwd);
     const terminal = openTerminal(t, m, "join",id);
     await terminal.sees("standin ready");
+    assert.equal(await retired("locus.write", {id,keys:btoa("forbidden-alias\n")}), "forbidden");
     await m.page.evaluate(async () => {
       window.id = (await terms.sessions())[0].id;
       window.frames = terms.follow(id)[Symbol.asyncIterator]();
       if ((await frames.next()).value.frame.tag !== "screen") throw Error("missing terminal screen");
     });
     const device = (await m.owner("devices")).stdout.trim();
-    assert.match(device,/^mls:[A-Za-z0-9_-]+$/);
+    assert.match(device,/^key:[0-9a-f]{64}$/);
+    // A local downgrade retires the whole write-capable session. It also
+    // ends any read that was using the old permit.
     await m.owner("watch-only",device);
+    await m.page.evaluate(async () => {
+      try { while (!(await frames.next()).done) {} }
+      catch (error) { if (!/ended|closed|unknown/i.test(error.message)) throw error; }
+    });
+    await assert.rejects(m.page.evaluate(() => terms.write(id,new TextEncoder().encode("forbidden-old\n"))));
+    await m.connect();
+    assert.equal(await m.page.evaluate(() => session.canWrite), false);
+    await m.page.evaluate(async () => {
+      window.frames = terms.follow(id)[Symbol.asyncIterator]();
+      if ((await frames.next()).value.frame.tag !== "screen") throw Error("missing read-only screen");
+    });
     await assert.rejects(m.page.evaluate(() => terms.write(id,new TextEncoder().encode("forbidden-watch\n"))));
     await assert.rejects(m.page.evaluate(cwd => terms.start("demo",cwd),m.cwd));
     terminal.type("watch-visible");

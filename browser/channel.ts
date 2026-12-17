@@ -1,6 +1,7 @@
 import { Codec, Connection, type Channel } from "./plexus-rt.ts";
 import { EchoClient } from "./echo.plexus.ts";
-import { Terminals } from "./terminals.ts";
+import { PrivateLink } from "./paired.ts";
+import { bindProvisioning, bindTerminals } from "./terminals.ts";
 
 // Every field below is inside one MLS private message. Only a complete
 // reassembled frame is passed to the Plexus codec.
@@ -101,11 +102,12 @@ type Logs = {
 };
 
 export async function openLocal(
-  logs: Logs, identity: Uint8Array, key: Uint8Array, signal: AbortSignal,
+  logs: Logs, identity: Uint8Array, key: Uint8Array, signal: AbortSignal, machine: string,
 ) {
   const codec = await Codec.load();
   signal.throwIfAborted();
   const abort = new AbortController();
+  const inner = new PrivateLink(machine, key);
   const nonce = crypto.getRandomValues(new Uint8Array(16));
   let session: Uint8Array | undefined;
   let receive!: (frame: Uint8Array) => void;
@@ -126,6 +128,7 @@ export async function openLocal(
     for (const entry of flight) clearTimeout(entry.timer);
     flight.length = 0;
     outgoing.clear();
+    inner.free();
     pieces = [];
     closed("Local call outcome unknown (" + reason + ")");
   }
@@ -165,6 +168,9 @@ export async function openLocal(
     if (writing || !session || abort.signal.aborted) return;
     writing = true;
     try {
+      // Let synchronous calls share the first sealed append. Take the writer
+      // first so only one pump drains this turn, even if an ACK also arrives.
+      if (windowed) await Promise.resolve();
       while (!abort.signal.aborted && flight.length < (windowed ? windowEntries : 1)) {
         const bytes = outgoing.take(session, windowBytes - used, windowed);
         if (!bytes) break;
@@ -181,19 +187,19 @@ export async function openLocal(
 
   const channel: Channel = {
     // Sample the first four items at the reader's pace. For a sustained
-    // stream grant half-window top-ups, scaled to the largest observed item.
+    // stream scale the credit window to the largest observed item.
     streamWindow(method, taken, largest) {
       // PTY output chunks are bounded at the source. Start prefetching as
       // soon as its first screen or replay record has been consumed.
-      if (!windowed || (method !== "locus.watch" && taken < 4)) return 1;
+      if (!windowed || (method !== "dispatch.watch" && taken < 4)) return 1;
       return Math.max(1, Math.min(256, Math.floor(fragmentLimit / largest)));
     },
-    receive(on) { receive = on; },
+    receive(on) { receive = frame => inner.receive(frame, on); },
     closed(on) { closed = on; },
     protocolError: end,
     send(frame) {
       if (abort.signal.aborted) return;
-      try { outgoing.push(frame); void pump(); }
+      try { inner.send(frame, part => outgoing.push(part)); void pump(); }
       catch (err) { failed(err); }
     },
   };
@@ -210,6 +216,8 @@ export async function openLocal(
       const op = bytes[4], id = bytes.subarray(5, 21);
       if (op === READY && bytes.length === 37 && !session && nonce.every((b, i) => b === id[i])) {
         session = bytes.slice(21);
+        outgoing.push(inner.request());
+        void pump();
         // Older machines ignore this offer and keep sending single fragments.
         void logs.post(packet(WINDOW, session)).catch(failed);
         continue;
@@ -260,11 +268,44 @@ export async function openLocal(
   try {
     void logs.post(packet(OPEN, nonce, key, identity)).catch(failed);
     await connection.ready;
+    const access = await connection.call("computer.access", {});
     clearTimeout(timer);
     monitor = setTimeout(checkConnection, 2000);
     return {
+      trace: access && typeof access === "object" && "trace" in access && typeof access.trace === "string" ? access.trace : undefined,
+      canWrite: !!access && typeof access === "object" && "canWrite" in access && access.canWrite === true,
+      choices: access && typeof access === "object" && "choices" in access ? access.choices : undefined,
       echo: new EchoClient(connection),
-      terminals: () => new Terminals(connection).bind(),
+      signaling: connection,
+      // Fresh rights are required before opening protected history and
+      // when an already-open view regains focus or handles a request.
+      readAccess: () => connection.call("computer.access", {}),
+      signal: abort.signal,
+      async routes(): Promise<RTCConfiguration> {
+        const { TurnClient } = await import("./turn.plexus.ts");
+        const client = new TurnClient(connection);
+        try { await client.bind(); }
+        catch (error) {
+          // Pre-TURN hosts don't have this mount. Never downgrade a denial,
+          // an interface mismatch or a failure after the mount was found.
+          if ((error as {code?:string}).code === "not-found") return {};
+          throw error;
+        }
+        const routes = await client.issue();
+        return { iceServers: routes.servers, iceTransportPolicy: routes.relayOnly ? "relay" : "all" };
+      },
+      async transfers() {
+        const { TransferClient } = await import("./transfer.plexus.ts");
+        return new TransferClient(connection).bind();
+      },
+      async desktop() {
+        const { DesktopClient } = await import("./desktop.plexus.ts");
+        return new DesktopClient(connection).bind();
+      },
+      canReadHistory: !!access && typeof access === "object" && "canReadHistory" in access && access.canReadHistory === true,
+      canProvision: !!access && typeof access === "object" && "canProvision" in access && access.canProvision === true,
+      provisioning: () => bindProvisioning(connection, access),
+      terminals: () => bindTerminals(connection, access),
       async close() {
         stop();
         await Promise.all([closing, reader]);

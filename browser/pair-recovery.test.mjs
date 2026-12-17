@@ -62,3 +62,21 @@ test("a reloaded browser recovers a posted Welcome after expiry without the secr
   assert.deepEqual(result, {text: "resumed", ceremonies: {create: 0, get: 0}});
   assert.equal(entries(f.dir, name).filter(e => e.direction === 0).length, 2);
 });
+
+test("a reserved host pin is checked before WebAuthn or saving a request", {timeout:45000}, async t => {
+  const f = await fixture(t);
+  const name = "reserved";
+  const invite = await f.local(name);
+  const {key} = JSON.parse(Buffer.from(invite.slice("relay1.".length), "base64url"));
+  const {page} = await f.device(name);
+  await page.evaluate(async ({name,key})=>{ await testRelay.accept(name,key); },{name,key});
+  const attempt = pin => page.evaluate(async ({pin,invite})=>{
+    try { await device.pair(invite,undefined,pin); return "paired"; }
+    catch(error) { return error.message; }
+  },{pin,invite});
+  assert.equal(await attempt("wrong"), "Host pin mismatch");
+  const state = () => page.evaluate(async ()=>[await device.joined(),await device.pending(),ceremonies.create]);
+  assert.deepEqual(await state(),[false,false,0]);
+  assert.equal(await attempt(key), "paired");
+  assert.deepEqual(await state(),[true,false,1]);
+});

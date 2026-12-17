@@ -15,7 +15,7 @@ const run = promisify(execFile);
 const require = createRequire(new URL("../browser/package.json", import.meta.url));
 export const {chromium} = require(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 const dist = resolve(import.meta.dirname, "../browser/dist");
-const bin = resolve(import.meta.dirname, "../target/debug");
+const bin = resolve(process.env.RELAY_BUILD_TARGET ?? resolve(import.meta.dirname, "../target"), "debug");
 
 async function key(path) {
   const kp = generateKeyPairSync("ed25519");
@@ -38,7 +38,7 @@ export async function fixture(t) {
   });
   const server = createServer(async (req, res) => {
     if (req.url === "/") return res.writeHead(200, {"Content-Type":"text/html"}).end("<!doctype html>");
-    if (!/^\/(?:pkg\/)?[\w.-]+\.(?:js|wasm)$/.test(req.url)) return res.writeHead(404).end();
+    if (!/^\/(?:pkg\/|novnc\/(?:[a-zA-Z0-9_-]+\/)+)?[\w.-]+\.(?:js|wasm)$/.test(req.url)) return res.writeHead(404).end();
     try {
       const file = await readFile(join(dist, req.url));
       res.writeHead(200, {"Content-Type":req.url.endsWith(".js") ? "text/javascript" : "application/wasm"}).end(file);
@@ -53,7 +53,13 @@ export async function fixture(t) {
   async function start(program, args, log, options = {}) {
     const stream = createWriteStream(log, {mode:0o600});
     await once(stream, "open");
-    const child = spawn(program, args, {...options, stdio:["ignore","pipe",stream]});
+    const profile = process.env.RELAY_CHECK_SYNC_DIR;
+    if (profile) {
+      const role = program.endsWith("check-service") ? "service" : "local";
+      options.env = {...(options.env ?? process.env), LD_PRELOAD:join(profile, "sync.so"),
+        SYNC_TRACE_FILE:join(profile, role)};
+    }
+    const child = spawn(program, args, {...options, stdio:[options.stdin ?? "ignore","pipe",stream]});
     const exited = once(child, "exit");
     await once(child, "spawn");
     stop.push(async () => {
@@ -92,13 +98,17 @@ export async function fixture(t) {
 
   const daemons = new Map();
   const echoEvents = name => join(work, name, "echo-events");
-  async function startLocal(name, traceEcho = false) {
+  // `confirm` starts the machine `--confirm` (PASSKEY-4): its stdin is a
+  // pipe the check types into, and its stdout says what waits.
+  async function startLocal(name, traceEcho = false, confirm = false) {
     const path = join(work, name);
     const child = await start(join(bin,"relay"), ["--data",path,"--key-file",join(path,"local.key"),
-      "--server-key",service.key,"--user",person,"--destination",name,"--url",service.door],
-      join(path,"daemon.log"), {env: traceEcho
-        ? {...process.env, RELAY_CHECK_ECHO_EVENTS:echoEvents(name)} : process.env});
+      "--server-key",service.key,"--user",person,"--destination",name,"--url",service.door,
+      ...(confirm ? ["--confirm"] : [])],
+      join(path,"daemon.log"), {stdin: confirm ? "pipe" : "ignore", env: traceEcho
+        ? {...process.env, RELAY_CHECK_ECHO_EVENTS:echoEvents(name), ...(traceEcho === "live" ? {RELAY_CHECK_LIVE_ECHO:"1", RELAY_DESKTOP_STATS:"1"} : {})} : process.env});
     daemons.set(name, child);
+    return child;
   }
   async function killLocal(name) {
     const child = daemons.get(name);
@@ -116,6 +126,12 @@ export async function fixture(t) {
     const token = await rotate(name);
     if (runDaemon) await startLocal(name, traceEcho);
     return token;
+  }
+
+  // `relay card`: the machine's public keys, as a further device is given them.
+  async function card(name) {
+    const {stdout} = await run(join(bin,"relay"), ["card","--data",join(work,name)]);
+    return stdout.trim();
   }
 
   async function device(name) {
@@ -155,7 +171,7 @@ export async function fixture(t) {
     };
     return {page, context, cdp, authenticatorId, load, pair};
   }
-  return {dir, logPath, keyPath, person, local, startLocal, killLocal, echoEvents, rotate, device,
+  return {dir, logPath, keyPath, person, local, startLocal, killLocal, echoEvents, rotate, device, card,
     localDir: name => join(work, name),
-    stopService, localDb: name => join(work,name,"local.db")};
+    stopService, localDb: name => join(work,name,"mls.db")};
 }

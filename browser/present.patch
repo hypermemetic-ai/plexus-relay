@@ -1,0 +1,30 @@
+diff --git a/core/display.js b/core/display.js
+--- a/core/display.js
++++ b/core/display.js
+@@ -289,4 +289,5 @@ export default class Display {
+                 this._targetCtx.drawImage(this._backbuffer,
+                                           x, y, w, h,
+                                           vx, vy, w, h);
++                this._target.dispatchEvent(new Event("rfb-draw", { bubbles: true }));
+             }
+diff --git a/core/rfb.js b/core/rfb.js
+--- a/core/rfb.js
++++ b/core/rfb.js
+@@ -2233,11 +2233,9 @@
+         // Only supported with full depth support
+         if (this._fbDepth == 24) {
+-            if (supportsWebCodecsH264Decode) {
+-                encs.push(encodings.encodingH264);
+-            }
++            // Text mode requests lossless rectangles. Withhold JPEG
++            // quality hints as well so Tight does not switch to JPEG.
+             encs.push(encodings.encodingTight);
+             encs.push(encodings.encodingTightPNG);
+             encs.push(encodings.encodingZRLE);
+-            encs.push(encodings.encodingJPEG);
+             encs.push(encodings.encodingHextile);
+             encs.push(encodings.encodingRRE);
+@@ -2248,3 +2246,2 @@
+         // Psuedo-encoding settings
+-        encs.push(encodings.pseudoEncodingQualityLevel0 + this._qualityLevel);
+         encs.push(encodings.pseudoEncodingCompressLevel0 + this._compressionLevel);

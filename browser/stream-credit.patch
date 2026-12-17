@@ -1,5 +1,15 @@
 --- a/plexus-rt.ts
 +++ b/plexus-rt.ts
+@@ -113,6 +113,8 @@
+     this.u8.set(header, at);
+     const kind = this.binary ? x.read_binary!(header.length) : x.read(header.length);
++    // Decoding an otherwise valid open can grow memory, detaching the
++    // old typed arrays even when input() already had room for the bytes.
++    this.views();
+     if (kind < 0) {
+-      this.views();
+       this.error = dec.decode(this.u8.subarray(x.output(), x.output() + x.output_len()));
+       return kind;
 @@ -180,4 +180,6 @@
  /// Bytes out, bytes in. A WebSocket, a pipe, a worker's port, or `pair()`.
  export interface Channel {
@@ -18,13 +28,13 @@
 +type Sink = { item(body: Json, bytes: number): void; end(): void; fail(f: Wire): void };
  type Send = (kind: number, body?: Json, raw?: boolean) => void;
  type Sender = { grant(n: number): void; stop(): void };
-@@ -387,5 +389,5 @@
-         if (n > 0) call.acknowledgeBytes = undefined;
-         call.input?.grant(n);
--      } else if (kind === Kind.item) call.sink.item(c.body(bytes));
-+      } else if (kind === Kind.item) call.sink.item(c.body(bytes), bytes.length);
-       else if (kind === Kind.end) {
-         this.calls.delete(c.call);
+@@ -386,5 +388,5 @@
+       } else if (kind === Kind.item) {
+         const value = c.body(bytes);
+-        if (value != null) return call.sink.item(value);
++        if (value != null) return call.sink.item(value, bytes.length);
+         const id = c.call;
+         this.calls.delete(id);
 @@ -493,12 +495,14 @@
        [Symbol.asyncIterator]() {
          const ready: Json[] = [];
@@ -37,12 +47,12 @@
 +          item: (b, bytes) => { largest = Math.max(largest, bytes); ready.push(b); poke(); },
            end: () => { done = true; poke(); },
            fail: (f) => { if (signal?.aborted) ready.length = 0; failed = failedFrom(f, failure); done = true; poke(); },
-         }, input, signal, format, traceparent);
+         }, input, signal, format);
 -        if (!done) self.send(id, Kind.credit, WINDOW - 1);   // the open itself carries credit for one
 +        if (!window && !done) self.send(id, Kind.credit, WINDOW - 1);   // the open itself carries credit for one
          let taken = 0;
          return {
-@@ -507,5 +511,13 @@
+@@ -507,5 +511,16 @@
              if (ready.length) {
                // Every few items taken, say the activation may write that many more.
 -              if (++taken % TOP_UP === 0 && !done) self.send(id, Kind.credit, TOP_UP);
@@ -50,7 +60,10 @@
 +              if (window && !done) {
 +                outstanding--;
 +                const target = window(method, taken, largest);
-+                if (outstanding <= target / 2 && outstanding < target) {
++                // A receipt and a credit each wait for an ordered append.
++                // For sustained streams replenish in larger batches.
++                const lowWater = target >= 16 ? target / 4 : target / 2;
++                if (outstanding <= lowWater && outstanding < target) {
 +                  self.send(id, Kind.credit, target - outstanding);
 +                  outstanding = target;
 +                }

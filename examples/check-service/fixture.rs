@@ -1,7 +1,9 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use ed25519_dalek::SigningKey;
 use futures::{SinkExt, StreamExt, future};
 use plexus::{Caller, Channel, tls::Identity};
+use plexus_permissions::computer::{Delegation, OPERATIONS, Permit};
 use serde_json::{Value, json};
 use simple_relay::{application, door::Door, store::RelayStore};
 use std::{
@@ -54,7 +56,36 @@ pub async fn run() -> io::Result<()> {
     );
 
     let store = RelayStore::open();
-    let door = Door::new(store.clone(), identity);
+    // This loopback fixture explicitly grants its diagnostic service. The
+    // application never issues an echo permit, even to an administrator.
+    let signing = SigningKey::from_bytes(
+        &std::fs::read(key_file)?
+            .try_into()
+            .map_err(|_| io::Error::other("expected a test seed"))?,
+    );
+    let door =
+        Door::new(store.clone(), identity).with_computers(move |pin, epoch, owner, name, raw| {
+            let denied = || plexus::fail("forbidden", "invalid test request", ());
+            let v: Value = serde_json::from_str(raw.get()).map_err(|_| denied())?;
+            let permit = Permit {
+                harness_history: false,
+                computer_peers: Default::default(),
+                provider_peers: Default::default(),
+                group: format!("check/{name}"),
+                host: pin.into(),
+                user: owner.into(),
+                browser: v["browser"].as_str().ok_or_else(denied)?.into(),
+                generation: epoch.to_string(),
+                revision: 1,
+                operations: OPERATIONS
+                    .into_iter()
+                    .chain(["echo"])
+                    .map(String::from)
+                    .collect(),
+            };
+            let nonce = v["nonce"].as_str().ok_or_else(denied)?.into();
+            plexus::raw(&Delegation::issue(&signing, permit, nonce).map_err(|_| denied())?)
+        });
     let door_capture = capture.clone();
     let person = person.clone();
     let origin = origin.clone();
@@ -146,18 +177,17 @@ fn observe(ch: Channel, file: Arc<Mutex<File>>, link: &'static str) -> Channel {
             .write_all(line.as_bytes())
     };
     let sent = record.clone();
-    Channel {
-        binary_input: ch.binary_input,
-        send: Box::pin(
-            ch.send
-                .with(move |bytes: Bytes| future::ready(sent("sent", &bytes).map(|()| bytes))),
-        ),
-        receive: Box::pin(ch.receive.map(move |result| {
+    let mut view = Channel::new(
+        ch.send
+            .with(move |bytes: Bytes| future::ready(sent("sent", &bytes).map(|()| bytes))),
+        ch.receive.map(move |result| {
             let bytes = result?;
             record("received", &bytes)?;
             Ok(bytes)
-        })),
-    }
+        }),
+    );
+    view.binary_input = ch.binary_input;
+    view
 }
 
 #[cfg(test)]

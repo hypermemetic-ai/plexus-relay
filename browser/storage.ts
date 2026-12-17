@@ -15,6 +15,13 @@ export interface DeviceState {
   request?: string;
   requestId?: string;
   expires?: number;
+  /** The first pairing's confirmation fingerprint, shown while it waits. */
+  fingerprint?: string;
+  /** A joining device reads the outbox after this offset (PASSKEY-4). */
+  joinFrom?: string;
+  joinSubmitted?: boolean;
+  /** Outbox messages another member sealed, dropped as not the machine's (PASSKEY-6). */
+  dropped?: number;
   pendingText?: string;
   cursor: string;
   sequence: number;
@@ -93,7 +100,7 @@ function encryption(inner: CryptoKey, outer: CryptoKey, id: string) {
 // before opening the strict write transaction, since awaiting it would close IDB.
 export class DeviceStore {
   readonly id: string;
-  constructor(user: string, name: string) {
+  constructor(user: string | readonly string[], name: string) {
     this.id = JSON.stringify([user, name]);
   }
   async lock<T>(name: string, run: () => Promise<T>): Promise<T> {
@@ -157,6 +164,32 @@ export class DeviceStore {
         db.close();
       }
     });
+  }
+
+  // Only expose the draft namespace. Never give callers a way to open or
+  // overwrite MLS state or stored messages with a caller-supplied label.
+  async drafts() {
+    const db = await database();
+    try {
+      const row: StateRow | undefined = await request(db.transaction("state").objectStore("state").get(this.id));
+      if (!row) throw new Error("Missing device");
+      const cipher = encryption(row.key, await fileKey(this.id, false), this.id);
+      const state: DeviceState = await cipher.open("state", row);
+      const [owner] = JSON.parse(this.id);
+      const access = Array.isArray(owner) && owner[0] === "access";
+      if (!state.joined && !access) throw new Error("Device is not paired");
+      const label = (slot: string) => JSON.stringify([access ? "access-draft" : "draft", state.mlsKey, slot]);
+      return {
+        async seal(slot: string, value: unknown) {
+          const { iv, data } = await cipher.seal(label(slot), value);
+          return JSON.stringify([encode(iv), encode(new Uint8Array(data))]);
+        },
+        async open(slot: string, encoded: string) {
+          const [iv, data] = JSON.parse(encoded);
+          return cipher.open(label(slot), { iv: decode(iv), data: decode(data).buffer });
+        },
+      };
+    } finally { db.close(); }
   }
 
   async history(): Promise<StoredMessage[]> {

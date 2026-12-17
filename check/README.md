@@ -8,7 +8,7 @@ The non-member gets the whole service database, log, frames, and service TLS see
 
 ## Run record, 2026-12-03
 
-From `simple-relay/` with Node 24.20.0, Playwright 1.62.1 and headless Chromium 151.0.7922.34, using Chromium's virtual CTAP2 authenticator with user verification enabled. The command exited 0.
+From `plexus-relay/` with Node 24.20.0, Playwright 1.62.1 and headless Chromium 151.0.7922.34, using Chromium's virtual CTAP2 authenticator with user verification enabled. The command exited 0.
 
 ```sh
 ./check/run.sh > target/relay-check-final.log 2>&1
@@ -59,7 +59,7 @@ The benchmark runs one warm-up and 25 sequential short `echo.say` calls in Chrom
 
 ## Shared terminal
 
-`node --test check/terminal.test.mjs` exercises the generated locus client over a paired Chromium session. The fixture writes a Python stand-in into a temporary directory and lists its absolute path and one project directory in the machine's launch policy. It requires Python 3 at `/usr/bin/python3`.
+`node --test check/terminal.test.mjs` exercises the generated Dispatch client over a paired Chromium session. The fixture writes a Python stand-in into a temporary directory and lists its absolute path and one project directory in the machine's launch policy. It requires Python 3 at `/usr/bin/python3`.
 
 The first test runs the stand-in through `relay run`, writes from the owner's terminal before opening the page, and checks the current screen. The page then sends 72 writes during 224 lines of PTY output. The check compares all live bytes with the local terminal and replays the same bytes from the page's saved offset.
 
@@ -101,9 +101,13 @@ TMPDIR="$PWD/target" node --test check/channel-performance.test.mjs
 
 The final channel and terminal regression files passed all seven and both tests respectively. The unmodified replay-injection test hit SQLite's writer lock once while installing its fixture trigger during a parallel run. It subsequently passed five isolated runs and the complete channel check. Both mixed-version pairings also passed the terminal access and removal check. The browser build applies the credit hook to its own copy of the pinned TypeScript runtime. A future upstream per-stream credit option could replace that patch. These results used the existing locus and Rust Plexus implementations.
 
+### Replaying the WAL profile on Linux
+
+After `./check/run.sh` builds the browser and binaries, run `node check/profile-terminal.mjs`. This compiles the RELAY-12 timing wrapper with `cc` in a temporary directory under `target`. It runs the original paired PTY assertions and prints three JSON records. Compare `total` for the whole interval including the transition to replay. Each role reports the number of real syncs and the sum of their durations in milliseconds. Service and local timings may overlap.
+
 ### Commands for this measurement
 
-Run from `simple-relay/`. The `target/` profile scripts were disposable instrumented copies of the test and its fixture. The acceptance and regression tests in `check/` run directly from the checkout.
+Run from `plexus-relay/`. The `target/` profile scripts were disposable instrumented copies of the test and its fixture. The acceptance and regression tests in `check/` run directly from the checkout.
 
 | Command | Observed result |
 | --- | --- |
@@ -113,21 +117,21 @@ Run from `simple-relay/`. The `target/` profile scripts were disposable instrume
 | `TMPDIR="$PWD/target" node --test target/slow-before.test.mjs` | Original build failed throughput at 4.4 frames/s |
 | `cargo build --locked --target-dir target -p simple-relay -p local-relay` and `cargo build --locked --target-dir target --example check-service` | Both crates and the fixture built |
 | `npm --prefix browser run build` and `npm --prefix browser run test:contract` | Browser built, both generated-client contracts passed |
-| `cargo test --locked --target-dir target -p local-relay --lib -- channel::tests device_access::tests` | Eight passed |
-| `TMPDIR="$PWD/target" cargo test --locked --target-dir target -p local-relay --test terminal` | Both passed |
+| `cargo test --locked --target-dir target -p plexus-locus --lib -- channel::tests device_access::tests` | Eight passed |
+| `TMPDIR="$PWD/target" cargo test --locked --target-dir target -p plexus-locus --test terminal` | Both passed |
 | `TMPDIR="$PWD/target" node --test check/channel.test.mjs` | Seven passed on the final run. Sequential calls measured 49.1 ms median and 51.7 ms p95 |
 | `TMPDIR="$PWD/target" node --test --test-name-pattern="unsealed input" check/channel.test.mjs` | Five consecutive isolated passes |
 | `TMPDIR="$PWD/target" node --test check/terminal.test.mjs` | Both passed |
 | `TMPDIR="$PWD/target" node --test --test-name-pattern='aborted open\|lost send reply\|transfers its outbox reader' check/relay.test.mjs check/prototype.test.mjs` | Three passed |
 | `TMPDIR="$PWD/target" node --test check/channel-performance.test.mjs` | Five passed. An earlier test snapshot raced the durable append. The final test waits for saturation and verifies every ciphertext size against SQLite |
 | `TMPDIR="$PWD/target" node --test check/terminal-performance.test.mjs` | Final run passed. The repeat measurements and misses appear above |
-| `cargo fmt -p simple-relay -p local-relay -- --check` and `git diff --check` | Both passed |
+| `cargo fmt -p plexus-relay -- --check`, `cargo fmt --manifest-path ../plexus-locus/Cargo.toml -p plexus-locus -- --check` and `git diff --check` | Both passed |
 
 For the additional SQLite profile, the scratch directory used `prof="$PWD/target/sqlite-profile"` and `base="$prof/old/w/simple-relay"`. These commands built the original sources and executed both profiles. Both terminal runs passed their assertions.
 
 ```sh
 git archive b142f48 | tar -x -C "$base"
-CARGO_BUILD_BUILD_DIR="$prof/obj" cargo build --locked --offline --manifest-path "$base/Cargo.toml" --target-dir "$base/target" -p local-relay --bin relay
+CARGO_BUILD_BUILD_DIR="$prof/obj" cargo build --locked --offline --manifest-path "$base/Cargo.toml" --target-dir "$base/target" -p plexus-locus --bin relay
 browser/node_modules/.bin/tsc -p "$base/browser/tsconfig.json"
 cc -Wall -Wextra -O2 -fPIC -shared -o "$prof/sync.so" "$prof/sync.c" -ldl
 bash "$prof/run.sh"
@@ -136,26 +140,39 @@ python3 target/sqlite-profile/report.py
 
 ## Native build and regression checks
 
-All commands below ran from `simple-relay/` on 2026-12-03.
+All commands below ran from `plexus-relay/` on 2026-12-03.
 
 | Command | Result |
 | --- | --- |
 | `cargo build --locked --target-dir target -p simple-relay -p local-relay` | Both crates built |
-| `cargo test --locked --target-dir target -p local-relay --test pair_command pair_command_prints_one_invitation_and_rotates_only_its_secret` | 1 passed |
-| `cargo test --locked --target-dir target -p local-relay --lib pairing::tests` | 2 passed, including a wrong challenge and a fresh enrollment using a spent secret |
-| `cargo test --locked --target-dir target -p local-relay --lib -- reopened_store_scopes_cursors_gaps_and_pending_echoes_to_the_admission a_lost_post_answer_is_retried_after_reopening_without_a_second_outbox_entry` | 2 passed |
-| `SIMPLE_RELAY_BIN="$PWD/target/debug/simple-relay" cargo test --locked --target-dir target -p local-relay --test peer -- offline_entries_arrive_once_in_order_and_echo_on_reconnect relay_restarts_after_append_and_local_dials_again silent_session_expires_and_the_same_key_replaces_it retention_gap_is_durable_visible_and_delivery_resumes first_claimant_cannot_receive_the_local_relays_bytes hundred_connected_relays_keep_their_own_logs_outside_the_tree` | 6 passed |
-| `SIMPLE_RELAY_BIN="$PWD/target/debug/simple-relay" cargo test --locked --target-dir target -p local-relay --test peer -- unknown_key_is_refused_before_the_peer_offer different_deliver_signature_is_refused_before_post` | 2 passed |
+| `cargo test --locked --target-dir target -p plexus-locus --test pair_command pair_command_prints_one_invitation_and_rotates_only_its_secret` | 1 passed |
+| `cargo test --locked --target-dir target -p plexus-locus --lib pairing::tests` | 2 passed, including a wrong challenge and a fresh enrollment using a spent secret |
+| `cargo test --locked --target-dir target -p plexus-locus --lib -- reopened_store_scopes_cursors_gaps_and_pending_echoes_to_the_admission a_lost_post_answer_is_retried_after_reopening_without_a_second_outbox_entry` | 2 passed |
+| `SIMPLE_RELAY_BIN="$PWD/target/debug/simple-relay" cargo test --locked --target-dir target -p plexus-locus --test peer -- offline_entries_arrive_once_in_order_and_echo_on_reconnect relay_restarts_after_append_and_local_dials_again silent_session_expires_and_the_same_key_replaces_it retention_gap_is_durable_visible_and_delivery_resumes first_claimant_cannot_receive_the_local_relays_bytes hundred_connected_relays_keep_their_own_logs_outside_the_tree` | 6 passed |
+| `SIMPLE_RELAY_BIN="$PWD/target/debug/simple-relay" cargo test --locked --target-dir target -p plexus-locus --test peer -- unknown_key_is_refused_before_the_peer_offer different_deliver_signature_is_refused_before_post` | 2 passed |
 | `cargo test --locked -p simple-relay --example check-service --target-dir target stand_in_requires_its_session_url_and_page_origin` | 1 passed |
 | `cargo test --locked -p simple-relay --lib --target-dir target contract_tests::served_ir_pins_the_surface_and_opaque_byte_types` | 1 passed |
 | `cargo test --locked -p simple-relay --lib --target-dir target contract_tests::read_and_watch_report_the_first_retained_offset` | 1 passed |
 | `AXON_BIN="$PWD/target/axon-build/debug/axon" cargo test --locked -p simple-relay --test axon --target-dir target axon_reads_the_same_outbox_after_a_process_restart` | 1 passed |
 | `cargo build --release --locked -p simple-relay --example check-service --target-dir target` | Built |
 | `target/release/examples/check-service` | Exited 1 with “check-service requires a debug build” before binding |
-| `cargo fmt -p simple-relay -p local-relay -- --check`, `rustfmt --edition 2024 --check local-relay/tests/support/registration.rs`, `git diff --check` | Passed |
+| `cargo fmt -p plexus-relay -- --check`, `cargo fmt --manifest-path ../plexus-locus/Cargo.toml -p plexus-locus -- --check`, `rustfmt --edition 2024 --check locus/tests/support/registration.rs`, `git diff --check` | Passed |
 
 ## Dependency notes
 
 The run used RELAY-4 revision `957549ad5fd8`, the Plexus TypeScript runtime at `93f0214cae8a`, and plexus-ui at `c0a8f2178849`. The LMLS library exports its service and keeps the registration verifier private. The local relay compiles the upstream verifier source by path. The browser uses the public Wasm snapshot and restore methods because the RELAY-4 IndexedDB adapter has no hook to add a message to its state transaction.
 
 The generated TypeScript runtime represents wire integers as JavaScript numbers during encoding and decoding. Offsets are exact through `Number.MAX_SAFE_INTEGER`. Hardware attestation follows the LMLS verifier's configured policy. This run exercised a virtual authenticator.
+
+## A further device joins (PASSKEY-4)
+
+`node --test check/join.test.mjs` (run by `./check/run.sh` after the channel check) pairs a first Chromium page on the new request (`RLP2`, its registration over `challenge("machine-pair", …)`), then:
+
+| Scenario | Observation |
+| --- | --- |
+| A second browser | `relay card` and the paired page's `device.card()` print the same card. The first page's passkey is copied into a second page's virtual authenticator (as a synced passkey or a moved security key would be). The second page joins with the card and one assertion; both pages open the next Echo reply and the second page's history holds nothing sent before it joined. The relay then copies the first page's sealed inbox entry into the outbox (PASSKEY-6): the second page opens it, sees the first page's key as its sender, not the card's MLS key, and drops it; the first page cannot open its own; both count one in `device.dropped()` and show the machine's replies and nothing else. Both call `echo.say` at once and each is answered its own `key:`; `relay devices` lists both; `relay remove` ends the second page's session while the first keeps calling. |
+| The relay stands in as the machine | With the machine stopped, a challenge the relay signs with a key of its own is refused before any touch. For a third page the machine's real challenge is answered, the machine is stopped before the join reaches it, and a Welcome from a group the relay made for that page's key package is refused. |
+| An earlier page's request | A request of the earlier version (`RLP1`) left in a page's store is answered `RLR1 \|\| SHA-256(request)`; the page drops it with `PairingOutdated` and pairs again on the same invitation. |
+| The first pairing, confirmed | The machine started `--confirm` prints the fingerprint the page's `pair(token, signal, shown)` callback receives; nothing is added until `y` is typed on the machine's stdin. |
+
+The relay's appends in the second case write `receipts` and `entries` as the service's store does, so the service's next append takes the following offset.
