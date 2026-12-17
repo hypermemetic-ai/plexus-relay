@@ -1,0 +1,67 @@
+name: Native desktop checks
+on:
+  workflow_dispatch:
+  push:
+    branches: ['RELAY-36/native-ci']
+    paths: ['check/native/**', '.github/workflows/native-desktop.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    if: github.repository == 'hypermemetic-ai/plexus-relay'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: plexus-relay/check/native
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: plexus-relay
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: hypermemetic-ai/plexus-locus
+          ref: 8ed8260859e99021ac04b1a9fcde9371aa53848c
+          path: plexus-locus
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: hypermemetic-ai/plexus-desktop
+          ref: c6a80a2b41c4c1ea8f37fa4978ed7dd664102a6d
+          path: plexus-desktop
+          persist-credentials: false
+      - name: Build and test installer, rollback and provider
+        run: |
+          set -euo pipefail
+          cargo build --locked
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            export PLEXUS_TEST_XVFB=$(command -v Xvfb)
+            cargo test --locked -- --include-ignored
+          else
+            cargo test --locked
+          fi
+      - name: Install and verify keyboard, pointer, repaint and release
+        run: |
+          set -euo pipefail
+          ext=
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            ext=.exe
+            HOME=$(cygpath -u "$USERPROFILE")
+          fi
+          probe="./target/debug/desktop-probe$ext"
+          "$probe" install
+          installed="$HOME/.local/share/locus/bin/locus$ext"
+          cmp "$probe" "$installed"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' "$installed"
+          else
+            "$installed"
+          fi
