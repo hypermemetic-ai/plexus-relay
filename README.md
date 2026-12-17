@@ -1,5 +1,24 @@
 # simple-relay
 
+## Build boundaries
+
+| Entry point | Workspace | Output |
+| --- | --- | --- |
+| Delivery server | `Cargo.toml` | `simple-relay` |
+| Computer runtime | `locus/Cargo.toml` (formerly `local-relay/`) | `locus` |
+| Desktop service | `locus/desktop/` (formerly `plexus-desktop/`) | library |
+| Agent service | sibling `agent-terminal/` | `plexus-dispatch` |
+
+Each workspace has its own lockfile. The host links the client of the relay crate with default features disabled. Its integration tests use the server as a development dependency. The browser contract check builds both workspaces.
+
+```sh
+cargo build --locked --bin simple-relay
+cargo build --locked --manifest-path locus/Cargo.toml --bin locus
+check/build-boundaries
+```
+
+Preserve the existing computer directory and service origin during upgrades. The matched App2 client calls `dispatch.*`. Roll back both sides together.
+
 A standalone Plexus service keeps an inbox and an outbox of opaque bytes for each accepted destination. The machine and browser are members of an MLS group. The locus serves `SimpleInbox` over a mutually pinned TLS connection, opens incoming private messages and serves a second Plexus connection to its paired browser. The application's public tree mounts the relay at `simple_relay`. Plexus names the generated interface `simple-relay`.
 
 ## What runs where
@@ -55,12 +74,12 @@ IR with `echo-ir` and runs `plexus-gen ts` to generate `DispatchClient`.
 `Terminals` extends it with terminal follow and reconnect behavior.
 Upgrade the daemon and clients together.
 
-The optional [managed provider setup](local-relay/PROVIDERS.md) describes
+The optional [managed provider setup](locus/PROVIDERS.md) describes
 the separate owner authorization, public identity pins and limits of sharing
 across computers. The browser binds the generated `ProvisioningClient`
 only on an eligible connection.
 
-[plexus-desktop](plexus-desktop/README.md) owns desktop sessions, TURN settings and transfer permissions. The locus supplies the authenticated device and its current access.
+[plexus-desktop](locus/desktop/README.md) owns desktop sessions, TURN settings and transfer permissions. The locus supplies the authenticated device and its current access.
 
 Use `Locus::with_service` to register another service locally. The controller checks the paired device at connection time. Each service must enforce its own permissions on each call. Use `Device::can_write()` for the current input permission.
 
@@ -82,6 +101,7 @@ For a local device, build and issue its first invitation on the machine. Choose 
 
 ```sh
 cargo build --locked --target-dir target --workspace
+cargo build --locked --manifest-path locus/Cargo.toml --target-dir target --bin locus
 target/debug/locus pair --name laptop --origin http://localhost:43117
 ```
 
@@ -312,6 +332,7 @@ Run these commands in `simple-relay/` with the supplied Plexus checkouts beside 
 
 ```sh
 cargo build --locked --workspace --target-dir target
+cargo build --locked --manifest-path locus/Cargo.toml --target-dir target --bin locus
 cargo build --locked --manifest-path ../../LLINK-9-work/axon/Cargo.toml \
   --bin axon --target-dir target/axon-build
 ```

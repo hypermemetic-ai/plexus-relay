@@ -140,7 +140,7 @@ AXON_BIN=/path/to/axon/target/debug/axon MENGER_LAYERS_ROOT=/path/to/menger-laye
 From the relay workspace, build the workspace, check service and generated browser client as in `check/run.sh`. Then run the following commands. The first two inspect the paired schema without granting access. The last runs the Rust clients and a paired browser against a disposable X display. It requires Chromium and Xtigervnc.
 
 ```sh
-cargo build --locked --target-dir target -p plexus-locus --example echo-ir
+cargo build --locked --manifest-path locus/Cargo.toml --target-dir target -p plexus-locus --example echo-ir
 axon --run "$PWD/target/debug/examples/echo-ir --stdio" desktop
 CHAT_TEST_XVNC=/path/to/Xtigervnc plexus-desktop/check-observations --browser
 ```
@@ -158,4 +158,4 @@ Build with exactly one Cargo feature matching the target. Linux is the default. 
 
 Native capture encodes VP8 in the Locus process. Linux operators can still configure an external provider with `RELAY_DESKTOP_PROVIDER` or a private `desktop.sock` under the policy directory. These take precedence. Failure or refusal ends the request without switching screens.
 
-Run `cargo test --locked -p plexus-desktop` from the workspace. The paired Chromium suite in `check/desktop.test.mjs` uses a simulated screen. See `menger-layers/installer/native.md` for single-platform release builds.
+Run `cargo test --locked --manifest-path locus/Cargo.toml -p plexus-desktop` from the workspace. The paired Chromium suite in `check/desktop.test.mjs` uses a simulated screen. See `menger-layers/installer/native.md` for single-platform release builds.

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+trap 'rm -f "$tmp/host" "$tmp/server"; rmdir "$tmp"' EXIT
+cargo tree --locked -e normal,build --prefix none -p plexus-relay >"$tmp/server"
+if grep -E '^(plexus-(locus|desktop|dispatch)|enigo|xcap|x11rb) ' "$tmp/server"; then
+  echo 'Relay server depends on a host component' >&2
+  exit 1
+fi
+cargo tree --locked --manifest-path locus/Cargo.toml -p plexus-locus -e normal,build,features -i plexus-relay "$@" >"$tmp/host"
+grep -q '^plexus-relay v' "$tmp/host"
+if grep -E 'plexus-relay feature "(server|default)"' "$tmp/host"; then
+  echo 'Locus enables the relay server' >&2
+  exit 1
+fi
+echo 'Relay and Locus build graphs are independent. Only the relay client is linked into Locus.'

@@ -11,7 +11,7 @@ impl Permit {
         if (ctx.writable)() != Some(true) || ctx.closed.has_changed().unwrap_or(true) {
             return Err(Error::Denied);
         }
-        let generation = ctx.policy.hub.permission(&ctx.principal, "input")?;
+        let generation = ctx.policy.observations.permission(&ctx.principal, "input")?;
         Ok(Self {
             ctx: ctx.clone(),
             generation,
@@ -26,7 +26,7 @@ impl Permit {
         }
         self.ctx
             .policy
-            .hub
+            .observations
             .permission(&self.ctx.principal, "input")?;
         Ok(())
     }

@@ -277,7 +277,7 @@ fn enrollment(host: &Host<'_>, dir: &Path, pin: &str, pair: bool) -> Result<Opti
                 "SELECT EXISTS(SELECT 1 FROM identity WHERE relay!=?1 OR key!=?2 OR destination!=?3)",
                 [pin, &host.principal, host.name], |r| r.get(0),
             )?;
-            ensure!(!changed, "relay pin or computer identity changed");
+            ensure!(!changed, "relay pin or computer identity changed. Check the original App2 server key and restore relay.key. Verify the fingerprint before reconnecting.");
         }
         if db.table_exists(None, "pairing")? {
             let row = db
@@ -289,7 +289,7 @@ fn enrollment(host: &Host<'_>, dir: &Path, pin: &str, pair: bool) -> Result<Opti
                 )
                 .optional()?;
             if let Some((matches, paired)) = row {
-                ensure!(matches, "computer name, identity or origin changed");
+                ensure!(matches, "computer name, identity or origin changed. Restore the original relay.key and verify the computer fingerprint before reconnecting.");
                 if !pair {
                     return Ok(None);
                 }

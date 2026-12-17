@@ -11,7 +11,7 @@ pub(super) async fn call(
     target: Option<String>,
 ) -> Result<Vec<Element>, Error> {
     actions::native(ctx)?;
-    let mut auth = ctx.policy.hub.permission(&ctx.principal, "inspect")?;
+    let mut auth = ctx.policy.observations.permission(&ctx.principal, "inspect")?;
     if (ctx.writable)().is_none() || ctx.closed.has_changed().unwrap_or(true) {
         return Err(Error::Denied);
     }
@@ -62,7 +62,7 @@ pub(super) async fn call(
                 return Err(Error::Unavailable);
             }
             permit.check()?;
-            ctx.policy.hub.permission(&ctx.principal, "inspect")?;
+            ctx.policy.observations.permission(&ctx.principal, "inspect")?;
             child
                 .stdin
                 .take()
@@ -82,7 +82,7 @@ pub(super) async fn call(
         if !result.status.success() {
             return Err(Error::Unavailable);
         }
-        ctx.policy.hub.permission(&ctx.principal, "inspect")?;
+        ctx.policy.observations.permission(&ctx.principal, "inspect")?;
         if (ctx.writable)().is_none() {
             return Err(Error::Denied);
         }

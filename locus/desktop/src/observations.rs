@@ -43,7 +43,7 @@ struct State {
     human: bool,
     viewer: bool,
 }
-pub(super) struct Viewer(Hub);
+pub(super) struct Viewer(ObservationService);
 impl Drop for Viewer {
     fn drop(&mut self) {
         let mut s = self.0.state.lock().unwrap();
@@ -110,12 +110,12 @@ impl Sample {
 }
 
 #[derive(Clone)]
-pub(super) struct Hub {
+pub(super) struct ObservationService {
     state: Arc<Mutex<State>>,
     tick: watch::Sender<()>,
     pub(super) capture: Arc<Mutex<()>>,
 }
-impl Default for Hub {
+impl Default for ObservationService {
     fn default() -> Self {
         Self {
             state: Default::default(),
@@ -124,7 +124,7 @@ impl Default for Hub {
         }
     }
 }
-impl Hub {
+impl ObservationService {
     pub(super) fn permission(
         &self,
         id: &str,
@@ -298,9 +298,9 @@ impl Hub {
         let tick = self.tick.subscribe();
         if !state.running {
             state.running = true;
-            let hub = self.clone();
+            let observations = self.clone();
             let slot = ctx.policy.slot.clone();
-            tokio::task::spawn_blocking(move || super::video::sample_native(hub, slot));
+            tokio::task::spawn_blocking(move || super::video::sample_native(observations, slot));
         }
         Ok(Subscription {
             capture_generation: state.capture_generation,
@@ -503,7 +503,7 @@ pub(super) struct Subscription {
 }
 impl Subscription {
     fn interrupted(&self) -> DesktopError {
-        match self.ctx.policy.hub.state.lock() {
+        match self.ctx.policy.observations.state.lock() {
             Ok(state) if state.capture_generation == self.capture_generation => {
                 DesktopError::Denied
             }
@@ -535,7 +535,7 @@ impl Subscription {
             let sample = self
                 .ctx
                 .policy
-                .hub
+                .observations
                 .state
                 .lock()
                 .map_err(|_| DesktopError::Unavailable)?
@@ -604,81 +604,81 @@ mod tests {
     #[tokio::test]
     async fn capture_failure_is_distinct_from_a_withdrawn_grant() {
         let policy = crate::Policy::default();
-        let hub = &policy.hub;
+        let observations = &policy.observations;
         let (_tx, rx) = watch::channel(());
         let subscription = || Subscription {
             ctx: policy.session("observer".into(), rx.clone(), || Some(true)),
-            tick: hub.tick.subscribe(),
-            cancel: hub.permission("observer", "changes").unwrap(),
-            capture_generation: hub.state.lock().unwrap().capture_generation,
+            tick: observations.tick.subscribe(),
+            cancel: observations.permission("observer", "changes").unwrap(),
+            capture_generation: observations.state.lock().unwrap().capture_generation,
             until: Instant::now() + TTL,
             start: Instant::now(),
             last: None,
         };
-        hub.set("observer", "changes").unwrap();
+        observations.set("observer", "changes").unwrap();
         let mut pending = subscription();
-        hub.failed();
+        observations.failed();
         assert!(matches!(
             pending.next().await,
             Err(DesktopError::Unavailable)
         ));
         let mut next = subscription();
-        hub.set("observer", "no-changes").unwrap();
-        hub.set("observer", "changes").unwrap();
+        observations.set("observer", "no-changes").unwrap();
+        observations.set("observer", "changes").unwrap();
         assert!(matches!(next.next().await, Err(DesktopError::Denied)));
     }
 
     #[test]
     fn takeover_invalidates_existing_permits_and_blocks_regrant() {
         let policy = crate::Policy::default();
-        let hub = &policy.hub;
+        let observations = &policy.observations;
         let (_tx, rx) = watch::channel(());
         let agent = policy.session("agent".into(), rx.clone(), || Some(true));
         let owner = policy.session("owner".into(), rx, || Some(true));
-        hub.set("agent", "input").unwrap();
-        hub.set("agent", "observe").unwrap();
-        hub.set("owner", "supervise").unwrap();
-        hub.set("other", "observe").unwrap();
+        observations.set("agent", "input").unwrap();
+        observations.set("agent", "observe").unwrap();
+        observations.set("owner", "supervise").unwrap();
+        observations.set("other", "observe").unwrap();
         let original = crate::actions::Permit::new(&agent).unwrap();
-        hub.supervise(&owner, "pause", "agent").unwrap();
+        observations.supervise(&owner, "pause", "agent").unwrap();
         assert!(crate::actions::Permit::new(&agent).is_err());
-        assert!(hub.permission("agent", "observe").is_ok());
-        hub.supervise(&owner, "resume", "agent").unwrap();
+        assert!(observations.permission("agent", "observe").is_ok());
+        observations.supervise(&owner, "resume", "agent").unwrap();
         assert!(original.check().is_err());
         let resumed = crate::actions::Permit::new(&agent).unwrap();
-        let viewer = hub.viewer(true);
+        let viewer = observations.viewer(true);
         assert!(resumed.check().is_err());
-        assert!(hub.permission("agent", "observe").is_err());
-        assert!(hub.permission("other", "observe").is_ok());
-        assert!(hub.set("agent", "input").is_err());
+        assert!(observations.permission("agent", "observe").is_err());
+        assert!(observations.permission("other", "observe").is_ok());
+        assert!(observations.set("agent", "input").is_err());
         drop(viewer);
         assert!(crate::actions::Permit::new(&agent).is_err());
-        hub.set("agent", "input").unwrap();
+        observations.set("agent", "input").unwrap();
         assert!(resumed.check().is_err());
         assert!(crate::actions::Permit::new(&agent).is_ok());
     }
 
     #[test]
     fn history_cannot_cross_approval_boundaries() {
-        let hub = Hub::default();
+        let observations = ObservationService::default();
         let policy = crate::Policy::default();
         let (_tx, rx) = watch::channel(());
         let alice = policy.session("alice".into(), rx.clone(), || Some(false));
         let bob = policy.session("bob".into(), rx, || Some(true));
-        hub.set("alice", "recall").unwrap();
-        hub.state
+        observations.set("alice", "recall").unwrap();
+        observations.state
             .lock()
             .unwrap()
             .history
             .push_back(frame(Instant::now()));
         std::thread::sleep(Duration::from_millis(1));
-        hub.set("bob", "recall").unwrap();
-        assert!(hub.recall(&bob, 0).unwrap().is_none());
-        assert!(hub.recall(&alice, 0).unwrap().is_some());
-        assert!(hub.recall(&alice, 30_000).unwrap().is_none());
-        hub.set("alice", "off").unwrap();
-        assert!(hub.state.lock().unwrap().history.is_empty());
-        assert!(hub.recall(&alice, 0).is_err());
+        observations.set("bob", "recall").unwrap();
+        assert!(observations.recall(&bob, 0).unwrap().is_none());
+        assert!(observations.recall(&alice, 0).unwrap().is_some());
+        assert!(observations.recall(&alice, 30_000).unwrap().is_none());
+        observations.set("alice", "off").unwrap();
+        assert!(observations.state.lock().unwrap().history.is_empty());
+        assert!(observations.recall(&alice, 0).is_err());
     }
     #[test]
     fn expiry_ends_capture_and_prunes_old_samples() {

@@ -334,7 +334,7 @@ struct Grant {
 
 #[derive(Clone)]
 pub struct Policy {
-    hub: observations::Hub,
+    observations: observations::ObservationService,
     input: Arc<tokio::sync::Mutex<()>>,
     inspection: Arc<tokio::sync::Mutex<()>>,
     pub(crate) socket: std::path::PathBuf,
@@ -348,7 +348,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            hub: Default::default(),
+            observations: Default::default(),
             input: Default::default(),
             inspection: Default::default(),
             socket: Default::default(),
@@ -370,7 +370,7 @@ pub enum AccessError {
 
 impl Policy {
     /// Give an authenticated browser its own permission channel. The capture
-    /// slot, input lock and supervision hub are still shared by the host. An
+    /// slot, input lock and supervision observations are still shared by the host. An
     /// unrelated browser opening chat cannot replace an active viewer.
     /// Callers enforce the signed permit on every service call and close the
     /// context when its lease ends. Each open still expires after 15 minutes.
@@ -412,9 +412,9 @@ impl Policy {
 
     /// End any live control session on downgrade, or all access on removal.
     pub fn revoke(&self, principal: &str, control_only: bool) {
-        let _ = self.hub.set(principal, "no-input");
+        let _ = self.observations.set(principal, "no-input");
         if !control_only {
-            let _ = self.hub.set(principal, "off");
+            let _ = self.observations.set(principal, "off");
         }
         self.grant.send_if_modified(|current| {
             if current
@@ -489,7 +489,7 @@ impl Policy {
             if mode == "input" && !writable {
                 return Err(AccessError::WatchOnly);
             }
-            return self.hub.set(&principal, &mode);
+            return self.observations.set(&principal, &mode);
         }
         let grants = &self.grant;
         let mut result = Err(AccessError::UnknownDevice);
@@ -520,7 +520,7 @@ impl Policy {
                     false
                 }
                 "off" => {
-                    let _ = self.hub.set(&principal, "off");
+                    let _ = self.observations.set(&principal, "off");
                     result = Ok(mode);
                     if mine.is_none() {
                         return false;
@@ -677,7 +677,7 @@ pub mod desktop {
             }
             Ok(ctx
                 .policy
-                .hub
+                .observations
                 .set(&ctx.principal, "observations")
                 .map_err(|_| DesktopError::Denied)?
                 .split(',')
@@ -692,7 +692,7 @@ pub mod desktop {
             expected: String,
         ) -> Result<Controller, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            ctx.policy.hub.supervise(ctx, &action, &expected)
+            ctx.policy.observations.supervise(ctx, &action, &expected)
         }
         /// List accessible desktop windows.
         pub async fn windows(&self) -> Result<Vec<Element>, DesktopError> {
@@ -797,7 +797,7 @@ pub mod desktop {
         /// Wait up to 30 seconds for a newer visual revision.
         pub async fn wait_for_change(&self, after: u64) -> Result<Option<Change>, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            let mut sub = ctx.policy.hub.subscribe(ctx, "changes")?;
+            let mut sub = ctx.policy.observations.subscribe(ctx, "changes")?;
             // A quiet screen is a successful poll. Cancellation and capture
             // failure are reported by next(), including during the wait.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -826,13 +826,13 @@ pub mod desktop {
             height: u32,
         ) -> Result<Frame, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            ctx.policy.hub.region(ctx, x, y, width, height).await
+            ctx.policy.observations.region(ctx, x, y, width, height).await
         }
 
         /// Wait for a fresh sample from the selected native desktop.
         pub async fn snapshot(&self) -> Result<Frame, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            let mut subscription = ctx.policy.hub.subscribe(ctx, "observe")?;
+            let mut subscription = ctx.policy.observations.subscribe(ctx, "observe")?;
             let sample = tokio::time::timeout(Duration::from_secs(45), subscription.next())
                 .await
                 .map_err(|_| DesktopError::Unavailable)??;
@@ -844,7 +844,7 @@ pub mod desktop {
             &self,
         ) -> Result<impl Stream<Item = Result<Frame, DesktopError>>, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            let sub = ctx.policy.hub.subscribe(ctx, "observe")?;
+            let sub = ctx.policy.observations.subscribe(ctx, "observe")?;
             Ok(stream::unfold(sub, |mut sub| async move {
                 let frame = sub.next().await.map(|sample| sample.frame());
                 Some((frame, sub))
@@ -856,7 +856,7 @@ pub mod desktop {
             &self,
         ) -> Result<impl Stream<Item = Result<Change, DesktopError>>, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            let sub = ctx.policy.hub.subscribe(ctx, "changes")?;
+            let sub = ctx.policy.observations.subscribe(ctx, "changes")?;
             Ok(stream::unfold(sub, |mut sub| async move {
                 let event = sub.next().await.map(|sample| sample.change());
                 Some((event, sub))
@@ -866,7 +866,7 @@ pub mod desktop {
         /// Latest retained sample at least ago_ms old, scoped to this grant.
         pub fn recall(&self, ago_ms: u32) -> Result<Option<Frame>, DesktopError> {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
-            ctx.policy.hub.recall(ctx, ago_ms)
+            ctx.policy.observations.recall(ctx, ago_ms)
         }
 
         /// The node identifies the caller from the sealed channel alone.
@@ -889,7 +889,7 @@ pub mod desktop {
             let ctx = self.context.as_ref().ok_or(DesktopError::Denied)?;
             let mut saved = true;
             ctx.policy
-                .hub
+                .observations
                 .set(&ctx.principal, "off")
                 .map_err(|_| DesktopError::Unavailable)?;
             ctx.policy.grant.send_if_modified(|current| {
@@ -975,12 +975,12 @@ pub mod desktop {
                     None,
                 )
             };
-            let hub = ctx.policy.hub.clone();
+            let observations = ctx.policy.observations.clone();
             let mut closed = ctx.closed.clone();
             let (tx, rx) = mpsc::channel(1);
             tokio::spawn(async move {
                 let slot = Arc::new(slot);
-                let _viewer = hub.viewer(control);
+                let _viewer = observations.viewer(control);
                 let signal = async {
                     futures::pin_mut!(answers);
                     if let Some(sdp) = answers.next().await
@@ -992,7 +992,7 @@ pub mod desktop {
                 let service = async {
                     if let Ok(link) = listener.link().await {
                         if let Err(error) = source
-                            .serve(link.channel, control, video, slot.clone(), hub)
+                            .serve(link.channel, control, video, slot.clone(), observations)
                             .await
                         {
                             eprintln!("locus desktop session ended ({error})");

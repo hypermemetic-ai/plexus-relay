@@ -77,11 +77,7 @@ impl Desktop {
                 _ = &mut end => return Ok(()),
                 bus = Connection::session() => bus?,
             };
-            let result = tokio::select! {
-                biased;
-                _ = end => Ok(()),
-                result = portal(bus.clone(),control,ready,events) => result,
-            };
+            let result = portal(bus.clone(), control, ready, events, end).await;
             let _ = bus.close().await;
             result
         });
@@ -152,6 +148,28 @@ async fn portal(
     control: bool,
     ready: oneshot::Sender<Source>,
     mut events: mpsc::Receiver<Event>,
+    mut stop: oneshot::Receiver<()>,
+) -> Result<()> {
+    // Cancel consent immediately. Once a lease exists, let it release input
+    // before closing the private portal connection.
+    let (active, mut started) = oneshot::channel();
+    let lease = session_loop(bus, control, ready, &mut events, active);
+    tokio::pin!(lease);
+    tokio::select! {
+        biased;
+        result = &mut lease => return result,
+        _ = &mut started => {},
+        _ = &mut stop => return Ok(()),
+    }
+    lease.await
+}
+
+async fn session_loop(
+    bus: Connection,
+    control: bool,
+    ready: oneshot::Sender<Source>,
+    events: &mut mpsc::Receiver<Event>,
+    active: oneshot::Sender<()>,
 ) -> Result<()> {
     let cast = Screencast::with_connection(bus.clone()).await?;
     let options = SelectSourcesOptions::default()
@@ -216,21 +234,28 @@ async fn portal(
         w,
         h,
         buttons: 0,
+        held: Default::default(),
     };
+    let _ = active.send(());
     if ready.send(source).is_err() {
         return Ok(());
     }
-    loop {
-        tokio::select! {
-            biased;
-            _ = closed.next() => break,
-            event = events.recv() => match event {
-                Some(event) => tokio::time::timeout(Duration::from_secs(1),device.notify(event)).await??,
-                None => break,
+    let result = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = closed.next() => break,
+                event = events.recv() => match event {
+                    Some(_) if events.is_closed() => break,
+                    Some(event) => tokio::time::timeout(Duration::from_secs(1),device.notify(event)).await??,
+                    None => break,
+                }
             }
         }
-    }
-    Ok(())
+        Ok(())
+    }.await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), device.release()).await;
+    result
 }
 
 struct Input<'a> {
@@ -240,6 +265,7 @@ struct Input<'a> {
     w: i32,
     h: i32,
     buttons: u8,
+    held: std::collections::BTreeSet<i32>,
 }
 fn state(down: bool) -> KeyState {
     if down {
@@ -253,13 +279,39 @@ fn coordinate(value: u16, extent: i32) -> f64 {
     f64::from(value) * f64::from(extent - 1) / 65535.0
 }
 impl Input<'_> {
+    async fn release(&mut self) {
+        for &sym in &self.held {
+            let _ = self
+                .remote
+                .notify_keyboard_keysym(self.session, sym, state(false), Default::default())
+                .await;
+        }
+        for (i, code) in [272, 274, 273].into_iter().enumerate() {
+            if self.buttons & (1 << i) != 0 {
+                let _ = self
+                    .remote
+                    .notify_pointer_button(self.session, code, state(false), Default::default())
+                    .await;
+            }
+        }
+    }
     async fn notify(&mut self, event: Event) -> Result<()> {
         let (x, y, mask) = match event {
             Event::Key(sym, down) => {
                 if let Ok(sym) = i32::try_from(sym) {
+                    if down {
+                        ensure!(
+                            self.held.len() < 256 || self.held.contains(&sym),
+                            "too many held keys"
+                        );
+                        self.held.insert(sym);
+                    }
                     self.remote
                         .notify_keyboard_keysym(self.session, sym, state(down), Default::default())
                         .await?;
+                    if !down {
+                        self.held.remove(&sym);
+                    }
                 }
                 return Ok(());
             }
@@ -277,6 +329,7 @@ impl Input<'_> {
         for (i, code) in [272, 274, 273].into_iter().enumerate() {
             let bit = 1 << i;
             if (mask ^ self.buttons) & bit != 0 {
+                self.buttons |= mask & bit;
                 self.remote
                     .notify_pointer_button(
                         self.session,
@@ -681,11 +734,14 @@ mod portal_fixture {
             let (ready, grant) = oneshot::channel();
             let (input, events) = mpsc::channel(8);
             let mut messages = MessageStream::from(&server);
-            let task = tokio::spawn(portal(client, control, ready, events));
+            let (stop, end) = oneshot::channel();
+            let task = tokio::spawn(portal(client, control, ready, events, end));
+            let (held, pressed) = oneshot::channel();
             let serve = async {
                 let mut asked = false;
                 let mut session = String::new();
                 let mut sent = false;
+                let mut held = Some(held);
                 while let Some(message) = messages.next().await {
                     let message = message?;
                     if message.message_type() != ashpd::zbus::message::Type::MethodCall {
@@ -730,8 +786,14 @@ mod portal_fixture {
                         "NotifyKeyboardKeysym" => {
                             let (_, _, key, state) =
                                 body.deserialize::<(ObjectPath, Options, i32, u32)>()?;
-                            assert_eq!((key, state), (107, 1));
+                            assert_eq!(key, 107);
                             server.reply(&header, &()).await?;
+                            if let Some(held) = held.take() {
+                                assert_eq!(state, 1);
+                                held.send(()).unwrap();
+                                continue;
+                            }
+                            assert_eq!(state, 0);
                             sent = true;
                             break;
                         }
@@ -784,6 +846,8 @@ mod portal_fixture {
                 assert_eq!(sent, control && !deny);
                 Ok::<_, anyhow::Error>(session)
             };
+            let mut stop = Some(stop);
+            let mut input = Some(input);
             let check = async {
                 if deny {
                     assert!(grant.await.is_err())
@@ -791,8 +855,19 @@ mod portal_fixture {
                     let stream = grant.await?;
                     assert_eq!(stream.node, 42);
                     if control {
-                        input.try_send(Event::Pointer(65535, 0, 0)).unwrap();
-                        input.try_send(Event::Key(107, true)).unwrap();
+                        input
+                            .as_ref()
+                            .unwrap()
+                            .try_send(Event::Pointer(65535, 0, 0))
+                            .unwrap();
+                        input
+                            .as_ref()
+                            .unwrap()
+                            .try_send(Event::Key(107, true))
+                            .unwrap();
+                        pressed.await?;
+                        drop(input.take());
+                        drop(stop.take());
                     }
                 }
                 Ok::<_, anyhow::Error>(())
@@ -814,7 +889,6 @@ mod portal_fixture {
             }
             let result = tokio::time::timeout(Duration::from_secs(1), task).await??;
             assert_eq!(result.is_err(), deny, "{result:?}");
-            assert!(input.is_closed());
         }
         Ok(())
     }

@@ -6,6 +6,7 @@ use std::{
 };
 
 mod group_host;
+mod install;
 mod public_host;
 mod terminal_cli;
 
@@ -17,6 +18,8 @@ use plexus_locus::{Locus, devices::Devices, join, pairing};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
+locus install
+locus rollback
 locus group --origin URL --group ID [--name NAME | --key-file HOST] [--wait-registration] --mode connect|chat|terminal.read,terminal.write|desktop.view,desktop.control [--data DIR --server-key PIN]
 locus connect --name NAME [--origin URL --server-key PIN] [--group ID --mode SERVICES]
 locus resume --name NAME [--origin URL --server-key PIN] [--group ID --mode SERVICES]
@@ -187,6 +190,12 @@ async fn main() -> io::Result<()> {
         .next_if(|arg| !arg.to_string_lossy().starts_with('-'))
         .unwrap_or_default();
     let command = command.to_str().ok_or_else(usage)?;
+    if matches!(command, "install" | "rollback") {
+        if args.next().is_some() {
+            return Err(usage());
+        }
+        return install::run(command == "rollback").map_err(io::Error::other);
+    }
     let subject = match command {
         "desktop"
             if args
@@ -239,6 +248,7 @@ async fn main() -> io::Result<()> {
                         | "--name"
                         | "--group"
                         | "--mode"
+                        | "--initial-desktop"
                         | "--paired-desktop"
                 ),
                 "pair" => matches!(flag, "--origin" | "--name"),
@@ -270,9 +280,7 @@ async fn main() -> io::Result<()> {
         let dir = if let Some(d) = get("--data") {
             PathBuf::from(d)
         } else if get("--name").is_some() {
-            let home = std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .ok_or_else(usage)?;
+            let home = std::env::home_dir().ok_or_else(usage)?;
             computer_dir(Path::new(&home), Some(text("--name")?))?
         } else if let Some(key) = get("--key-file") {
             Path::new(key)
@@ -322,9 +330,7 @@ async fn main() -> io::Result<()> {
     let dir = if let Some(dir) = get("--data") {
         PathBuf::from(dir)
     } else {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .ok_or_else(usage)?;
+        let home = std::env::home_dir().ok_or_else(usage)?;
         computer_dir(Path::new(&home), name)?
     };
     if matches!(command, "connect" | "resume") {
@@ -372,6 +378,20 @@ async fn main() -> io::Result<()> {
                 "Missing relay.key in existing Locus data. Restore the original key.",
             ));
         }
+        let paired_desktop = if get("--initial-desktop").is_some() {
+            let initial = text("--initial-desktop")?;
+            if get("--paired-desktop").is_some()
+                || !matches!(
+                    (command, initial),
+                    ("connect", "view" | "control" | "off") | ("resume", "resume")
+                )
+            {
+                return Err(usage());
+            }
+            install::initial(&dir, name.unwrap(), origin, pin, initial).map_err(io::Error::other)?
+        } else {
+            paired_desktop
+        };
         local_identity(&dir, None, command == "connect")?;
         let share = match (get("--group"), get("--mode")) {
             (None, None) => None,

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+check/build-boundaries
 cargo build --locked --target-dir target --workspace
+cargo build --locked --target-dir target --manifest-path locus/Cargo.toml --workspace
 cargo build --locked --target-dir target --example check-service
-cargo build --locked --target-dir target -p plexus-locus --example check-turn
+cargo build --locked --target-dir target --manifest-path locus/Cargo.toml -p plexus-locus --example check-turn
 npm --prefix browser ci --cache "$PWD/target/npm-cache" --no-audit --no-fund
 npm --prefix browser run build
 npm --prefix browser run test:contract

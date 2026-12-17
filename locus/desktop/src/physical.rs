@@ -36,7 +36,7 @@ impl Desktop {
         }
     }
 }
-use crate::observations::Hub;
+use crate::observations::ObservationService;
 use anyhow::{Result, ensure};
 use futures::{SinkExt, StreamExt};
 use plexus::{Channel, bytes::Bytes};
@@ -87,7 +87,7 @@ impl Source {
         control: bool,
         video: Option<Video>,
         slot: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
-        hub: Hub,
+        observations: ObservationService,
     ) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Self::External(source) = self {
@@ -105,7 +105,7 @@ impl Source {
             // Retain the exclusive slot through input cleanup even if the outer
             // WebRTC task is cancelled while a capture call is still returning.
             let _slot = slot;
-            let _capture = hub.capture.lock().unwrap();
+            let _capture = observations.capture.lock().unwrap();
             if output.is_closed() {
                 return Ok(());
             }
@@ -137,13 +137,13 @@ impl Source {
                 }
                 let now = Instant::now();
                 next = now + Duration::from_millis(66);
-                let sample = hub.due();
+                let sample = observations.due();
                 let (w, h, rgba) = desktop.capture()?;
                 let (width, height, yuv) = convert(w, h, &rgba)?;
                 if let Some(at) = sample
                     && let Ok(permit) = encoder.clone().try_acquire_owned()
                 {
-                    let tap = hub.clone();
+                    let tap = observations.clone();
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         tap.publish(at, w, h, &rgba);
@@ -252,10 +252,10 @@ fn convert(w: u32, h: u32, data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
 
 // Yield capture to the interactive worker before it opens the device.
 // Its frames feed the same subscribers until the WebRTC lease ends.
-pub(super) fn sample_native(hub: Hub, slot: std::sync::Arc<tokio::sync::Semaphore>) {
-    let stop = || !hub.wanted() || slot.available_permits() == 0;
+pub(super) fn sample_native(observations: ObservationService, slot: std::sync::Arc<tokio::sync::Semaphore>) {
+    let stop = || !observations.wanted() || slot.available_permits() == 0;
     let capture = || -> Result<()> {
-        let Ok(_guard) = hub.capture.try_lock() else {
+        let Ok(_guard) = observations.capture.try_lock() else {
             return Ok(());
         };
         if stop() {
@@ -266,19 +266,19 @@ pub(super) fn sample_native(hub: Hub, slot: std::sync::Arc<tokio::sync::Semaphor
         #[cfg(not(target_os = "linux"))]
         let mut desktop = Desktop::new(false)?;
         while !stop() {
-            if let Some(at) = hub.due() {
+            if let Some(at) = observations.due() {
                 let (w, h, rgba) = desktop.capture()?;
                 if !stop() {
-                    hub.publish(at, w, h, &rgba);
+                    observations.publish(at, w, h, &rgba);
                 }
             }
             std::thread::sleep(Duration::from_millis(25));
         }
         Ok(())
     };
-    while !hub.finish_if_idle() {
+    while !observations.finish_if_idle() {
         if !stop() && capture().is_err() && !stop() {
-            hub.failed();
+            observations.failed();
         }
         std::thread::sleep(Duration::from_millis(50));
     }
