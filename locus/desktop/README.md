@@ -117,7 +117,7 @@ new automation input. Independently granted observers can still see the screen.
 Recent frames temporarily replaces the live picture. Close it to return.
 
 On Linux, automation requires a native X11 display with XTest. Launch one
-Locus process and the target applications inside each `plexus-desktop/virtual-display PROGRAM [ARGS...]`
+Locus process and the target applications inside each `locus/desktop/virtual-display PROGRAM [ARGS...]`
 session. Each gets its own authenticated display and private accessibility
 bus. Use a unique Locus data directory per session. This isolates graphics
 and accessibility only. Processes still share their Unix user's files.
@@ -132,7 +132,7 @@ run the supervised editor test with GTK 3, Chromium and Pillow installed.
 
 ```sh
 AXON_BIN=/path/to/axon/target/debug/axon MENGER_LAYERS_ROOT=/path/to/menger-layers \
-  CHAT_TEST_XVNC=/path/to/Xtigervnc plexus-desktop/check-observations --agent
+  CHAT_TEST_XVNC=/path/to/Xtigervnc locus/desktop/check-observations --agent
 ```
 
 ### Checking the contract
@@ -142,7 +142,7 @@ From the relay workspace, build the workspace, check service and generated brows
 ```sh
 cargo build --locked --manifest-path locus/Cargo.toml --target-dir target -p plexus-locus --example echo-ir
 axon --run "$PWD/target/debug/examples/echo-ir --stdio" desktop
-CHAT_TEST_XVNC=/path/to/Xtigervnc plexus-desktop/check-observations --browser
+CHAT_TEST_XVNC=/path/to/Xtigervnc locus/desktop/check-observations --browser
 ```
 
 ## Screen providers

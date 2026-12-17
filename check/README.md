@@ -125,7 +125,7 @@ Run from `simple-relay/`. The `target/` profile scripts were disposable instrume
 | `TMPDIR="$PWD/target" node --test --test-name-pattern='aborted open\|lost send reply\|transfers its outbox reader' check/relay.test.mjs check/prototype.test.mjs` | Three passed |
 | `TMPDIR="$PWD/target" node --test check/channel-performance.test.mjs` | Five passed. An earlier test snapshot raced the durable append. The final test waits for saturation and verifies every ciphertext size against SQLite |
 | `TMPDIR="$PWD/target" node --test check/terminal-performance.test.mjs` | Final run passed. The repeat measurements and misses appear above |
-| `cargo fmt -p simple-relay -p plexus-locus -- --check` and `git diff --check` | Both passed |
+| `cargo fmt -p plexus-relay -- --check`, `cargo fmt --manifest-path locus/Cargo.toml -p plexus-locus -- --check` and `git diff --check` | Both passed |
 
 For the additional SQLite profile, the scratch directory used `prof="$PWD/target/sqlite-profile"` and `base="$prof/old/w/simple-relay"`. These commands built the original sources and executed both profiles. Both terminal runs passed their assertions.
 
@@ -156,7 +156,7 @@ All commands below ran from `simple-relay/` on 2026-12-03.
 | `AXON_BIN="$PWD/target/axon-build/debug/axon" cargo test --locked -p simple-relay --test axon --target-dir target axon_reads_the_same_outbox_after_a_process_restart` | 1 passed |
 | `cargo build --release --locked -p simple-relay --example check-service --target-dir target` | Built |
 | `target/release/examples/check-service` | Exited 1 with “check-service requires a debug build” before binding |
-| `cargo fmt -p simple-relay -p plexus-locus -- --check`, `rustfmt --edition 2024 --check local-relay/tests/support/registration.rs`, `git diff --check` | Passed |
+| `cargo fmt -p plexus-relay -- --check`, `cargo fmt --manifest-path locus/Cargo.toml -p plexus-locus -- --check`, `rustfmt --edition 2024 --check locus/tests/support/registration.rs`, `git diff --check` | Passed |
 
 ## Dependency notes
 
