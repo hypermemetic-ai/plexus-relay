@@ -3,9 +3,15 @@ use std::io;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
+    // Allow Axon to inspect the same schema without a paired device or a display.
+    if std::env::args().nth(1).as_deref() == Some("--stdio") {
+        return plexus_locus::paired_server(Default::default())
+            .serve_as(plexus::stdio::stdio(), plexus::Caller::new("generator"))
+            .await;
+    }
     let (client, service) = plexus::pair();
     tokio::spawn(
-        local_relay::paired_server(Default::default())
+        plexus_locus::paired_server(Default::default())
             .serve_as(service, plexus::Caller::new("generator")),
     );
     let (conn, driver) = plexus::Connection::new(client, None);

@@ -224,6 +224,39 @@ impl RelayStore {
         Ok(())
     }
 
+    /// Only the named owner's current admission may request an invitation.
+    /// Never return a token if the peer was replaced while it was issuing one.
+    pub async fn first_device(&self, owner: &str, name: &str, pin: &str) -> Option<String> {
+        let id = self.resolve(owner, name).ok()?;
+        let peer = self.sessions.lock().ok()?.get(pin)?.peer.clone();
+        if peer.admission != id {
+            return None;
+        }
+        let invitation = tokio::time::timeout(crate::door::RPC_TIMEOUT, peer.client.invitation())
+            .await
+            .ok()?
+            .ok()?;
+        let sessions = self.sessions.lock().ok()?;
+        Arc::ptr_eq(&sessions.get(pin)?.peer, &peer).then_some(invitation)
+    }
+
+    pub fn computers(&self, owner: &str) -> Result<Vec<(String, String, i64, bool)>> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| StoreError::NoSuchDestination)?;
+        Ok(self.db()?.query(
+            "SELECT public_key,destination,id FROM admissions WHERE user=? ORDER BY destination",
+            &[owner.into()],
+            |r| {
+                let pin: String = r.get(0)?;
+                let id = r.get(2)?;
+                let online = sessions.get(&pin).is_some_and(|p| p.peer.admission == id);
+                Ok((pin, r.get(1)?, id, online))
+            },
+        )?)
+    }
+
     /// Pins for the listener's next TLS handshake.
     pub fn accepted_keys(&self) -> Result<Vec<String>> {
         Ok(self
@@ -473,6 +506,17 @@ impl RelayStore {
         Ok(offset as u64)
     }
 
+    /// Latest committed outbox offset, including messages since pruned.
+    pub fn outbox_tail(&self, id: i64) -> Result<u64> {
+        let offset: Option<i64> = self.db()?.query_one(
+            "SELECT COALESCE((SELECT MAX(offset) FROM receipts WHERE admission=?1 AND direction=?2),0)
+             FROM admissions WHERE id=?1",
+            &[id.into(), (Direction::Outbox as i64).into()],
+            |row| row.get(0),
+        )?;
+        Ok(offset.ok_or(StoreError::NoSuchDestination)? as u64)
+    }
+
     pub fn read(
         &self,
         id: i64,
@@ -556,6 +600,26 @@ pub(crate) fn test_store() -> (Option<tempfile::TempDir>, RelayStore) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outbox_tail_skips_history_and_survives_retention() {
+        let (_dir, store) = test_store();
+        store.accept("mira", "work", "key-a").unwrap();
+        let id = store.resolve("mira", "work").unwrap();
+        assert_eq!(store.outbox_tail(id).unwrap(), 0);
+        for i in 0..3111u64 {
+            let mut bytes = [0; 4900];
+            bytes[..8].copy_from_slice(&i.to_be_bytes());
+            store.append_at(id, Direction::Outbox, &bytes, 1).unwrap();
+        }
+        store.append(id, Direction::Inbox, b"ask").unwrap();
+        assert_eq!(store.outbox_tail(id).unwrap(), 3111);
+        store.forget("mira", "work").unwrap();
+        assert!(matches!(
+            store.outbox_tail(id),
+            Err(StoreError::NoSuchDestination)
+        ));
+    }
 
     #[test]
     fn retry_after_age_expiry_returns_the_first_offset() {

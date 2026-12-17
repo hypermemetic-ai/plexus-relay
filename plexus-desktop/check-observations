@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# The only display in this test is private to the test user.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ ${1:-} == --agent ]]; then export LOCUS_GEOMETRY=800x600; exec plexus-desktop/virtual-display node --test check/agent.test.mjs; fi
+unset DISPLAY WAYLAND_DISPLAY RELAY_DESKTOP_PROVIDER RELAY_DESKTOP_COMMAND_ONLY
+dir=$(mktemp -d)
+trap 'if [[ -n ${pid:-} ]]; then kill "$pid" 2>/dev/null || :; wait "$pid" || :; fi; rm -rf -- "$dir"' EXIT
+export XAUTHORITY="$dir/auth"
+python3 - <<'PY'
+import os
+with open(os.environ["XAUTHORITY"],"wb") as f:
+    f.write(b"\xff\xff\0\0\0\0\0\x12MIT-MAGIC-COOKIE-1\0\x10"+os.urandom(16))
+PY
+"${CHAT_TEST_XVNC:-Xtigervnc}" -displayfd 3 -auth "$XAUTHORITY" -nolisten tcp -rfbport -1 \
+    -rfbunixpath "$dir/vnc" -rfbunixmode 0600 -SecurityTypes None -geometry 800x600 -depth 24 -noreset 3>"$dir/number" &
+pid=$!
+for n in {1..100}; do [[ -s "$dir/number" ]] && break; sleep .05; done
+number=$(cat "$dir/number")
+[[ $number =~ ^[0-9]+$ ]]
+kill -0 "$pid"
+export DISPLAY=":$number" PLEXUS_PRIVATE_SCREEN=1
+cargo test --locked -p plexus-desktop --test observations -- --include-ignored
+if [[ ${1:-} == --browser ]]; then node --test check/observations.test.mjs; fi

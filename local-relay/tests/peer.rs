@@ -3,10 +3,10 @@
 mod paired;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::future::LocalBoxFuture;
-use local_relay::LocalRelay;
 use paired::Paired;
 use plexus::tls::{Dial, Identity};
 use plexus::{Caller, Connection, PeerInterface, Server, peer};
+use plexus_locus::Locus;
 use rusqlite::Connection as Sql;
 use serde_json::{Value, json};
 use simple_relay::door::{IDLE_PROBE, RPC_TIMEOUT, door_interface, relay_door::RelayDoor};
@@ -132,8 +132,8 @@ impl Fixture {
         self.dir.path().join(format!("local-{seed}"))
     }
 
-    fn local(&self, user: u8, seed: u8, name: &str) -> LocalRelay {
-        LocalRelay::open(
+    fn local(&self, user: u8, seed: u8, name: &str) -> Locus {
+        Locus::open(
             &self.local_dir(seed),
             &key(seed),
             key(RELAY).principal(),
@@ -177,14 +177,9 @@ impl Fixture {
         Paired::new(&self.local_dir(seed), NAME, key(seed).principal(), id)
     }
 
-    fn kept(&self, seed: u8) -> Vec<(u64, Vec<u8>)> {
-        let db = Sql::open(self.local_dir(seed).join("local.db")).unwrap();
-        db.prepare("SELECT offset, sealed FROM entries ORDER BY offset")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
+    /// The last inbox offset the machine kept: its group's cursor.
+    fn kept(&self, seed: u8) -> u64 {
+        paired::position(&self.local_dir(seed))
     }
 }
 
@@ -404,7 +399,7 @@ async fn offline_entries_arrive_once_in_order_and_echo_on_reconnect() {
     let mut all = expected;
     all.push((4, vec![4]));
     assert_eq!(group.read(false, await_echo(&alice, ALICE, 4).await), all);
-    assert_eq!(group.read(true, f.kept(LAPTOP)), all);
+    assert_eq!(f.kept(LAPTOP), 4);
 }
 
 #[tokio::test]
@@ -418,7 +413,7 @@ async fn relay_restarts_after_append_and_local_dials_again() {
     connected(&alice, true).await;
     signal(&local, "-STOP");
     assert_eq!(send(&alice, &group.seal(&[42])).await, 1);
-    assert!(f.kept(LAPTOP).is_empty());
+    assert_eq!(f.kept(LAPTOP), 0);
     service.kill().await.unwrap();
     signal(&local, "-CONT");
     let (_service, url) = f.start(&[ALICE]).await;
@@ -428,7 +423,7 @@ async fn relay_restarts_after_append_and_local_dials_again() {
         group.read(false, await_echo(&alice, ALICE, 1).await),
         expected
     );
-    assert_eq!(group.read(true, f.kept(LAPTOP)), expected);
+    assert_eq!(f.kept(LAPTOP), 1);
 }
 
 #[tokio::test]
@@ -438,7 +433,7 @@ async fn silent_session_expires_and_the_same_key_replaces_it() {
     let alice = person(&url, ALICE).await;
     accept(&alice, NAME, LAPTOP).await;
     let mut group = f.paired(LAPTOP);
-    let local = f.local_process();
+    let mut local = f.local_process();
     connected(&alice, true).await;
     let eight = group.seal(&[8]);
     assert_eq!(send(&alice, &eight).await, 1);
@@ -470,6 +465,14 @@ async fn silent_session_expires_and_the_same_key_replaces_it() {
     .expect("silent open socket must expire within the probe interval and timeout");
     stop.send(()).unwrap();
     assert!(sending.await.unwrap() > 1);
+    // Expiring a silent network session does not evict a local writer.
+    // The stopped child still owns its data directory until it is reaped.
+    let lock = std::fs::File::open(f.local_dir(LAPTOP).join("lock")).unwrap();
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    local.kill().await.unwrap();
     let _replacement = f.local_process();
     connected(&alice, true).await;
     assert_eq!(send(&alice, &group.seal(&[9])).await, 2);
@@ -507,7 +510,7 @@ async fn retention_gap_is_durable_visible_and_delivery_resumes() {
         notice.contains("offsets 1 through 1") && notice.contains("first available is 2"),
         "{notice}"
     );
-    let local_db = Sql::open(f.local_dir(LAPTOP).join("local.db")).unwrap();
+    let local_db = Sql::open(f.local_dir(LAPTOP).join("mls.db")).unwrap();
     let (from, first): (i64, i64) = local_db
         .query_row("SELECT missing_from,first FROM gaps", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -522,10 +525,7 @@ async fn retention_gap_is_durable_visible_and_delivery_resumes() {
         group.read(false, await_echo(&alice, ALICE, 2).await),
         [(1, vec![2]), (2, vec![3])]
     );
-    assert_eq!(
-        group.read(true, f.kept(LAPTOP)),
-        [(2, vec![2]), (3, vec![3])]
-    );
+    assert_eq!(f.kept(LAPTOP), 3);
 }
 
 #[tokio::test]
@@ -545,7 +545,7 @@ async fn first_claimant_cannot_receive_the_local_relays_bytes() {
     );
     assert_eq!(destination(&bob).await["connected"], false);
     assert!(outbox(&bob, BOB, NAME).await.is_empty());
-    assert!(f.kept(LAPTOP).is_empty());
+    assert_eq!(f.kept(LAPTOP), 0);
 
     call(&bob, "simple_relay.forget", json!({"name":NAME})).await;
     accept(&alice, "wrong-name", LAPTOP).await;
@@ -765,7 +765,164 @@ async fn hundred_connected_relays_keep_their_own_logs_outside_the_tree() {
             group.read(false, await_echo(c, *user, 1).await),
             [(1, vec![*local])]
         );
-        assert_eq!(group.read(true, f.kept(*local)), [(1, vec![*local])]);
+        assert_eq!(f.kept(*local), 1);
         assert_eq!(destination(c).await["connected"], true);
     }
+}
+
+/// Import preserves the leaf and watch-only bit. The stand-alone relay has
+/// no App2 policy issuer. The old single-layer MLS peer must fail closed
+/// both before and after the local owner allows input. The App2 integration
+/// tests cover a current authorized paired browser on a private workload.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paired_device_keeps_its_identity_but_needs_an_issuer_and_private_session() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let group = f.paired(LAPTOP);
+    let device = plexus_mls::principal(&group.device.signature_key());
+    {
+        let old = Sql::open(f.local_dir(LAPTOP).join("local.db")).unwrap();
+        let admission: u64 = old
+            .query_row("SELECT admission FROM pairing", [], |r| r.get(0))
+            .unwrap();
+        old.execute(
+            "INSERT INTO device_pin VALUES(?1,?2,?3)",
+            rusqlite::params![admission, b"test device", group.device.signature_key()],
+        )
+        .unwrap();
+        old.execute("INSERT INTO device_policy VALUES(?1,1)", [admission])
+            .unwrap();
+    }
+    let folder = f.local_dir(LAPTOP);
+    let programs = json!({"programs":{"true":["/usr/bin/true"]}, "folders":[folder]});
+    std::fs::write(folder.join("locus.json"), programs.to_string()).unwrap();
+    let _local = f.local_process();
+    connected(&alice, true).await;
+
+    let member_dir = f.dir.path().join("member");
+    let member = plexus_mls::Member::open(
+        plexus_mls::State::create(&member_dir, &group.device).unwrap(),
+        &url,
+        key(RELAY).principal(),
+        &key(ALICE),
+        NAME,
+    )
+    .unwrap();
+    let link = timeout(WAIT, member.connect()).await.unwrap().unwrap();
+    let (conn, driver) = Connection::new(link.channel, Some(plexus_locus::echo::HASH));
+    tokio::spawn(driver);
+    let rejected = timeout(WAIT, conn.call("echo.say", json!({"text":"again"})))
+        .await
+        .unwrap();
+    assert!(
+        rejected.is_err(),
+        "an old MLS connection has no signed service grant"
+    );
+
+    let relay = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_relay"))
+            .args(args)
+            .arg("--data")
+            .arg(f.local_dir(LAPTOP))
+            .arg("--key-file")
+            .arg(f.dir.path().join("local.key"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(relay(&["devices"]), format!("{device}\n"));
+    // A local edit updates the enrolled leaf, and cannot promote the stale link.
+    let watch_only = || {
+        Sql::open(folder.join("mls.db"))
+            .unwrap()
+            .query_row(
+                "SELECT watch_only FROM devices WHERE principal=?1",
+                [&device],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    };
+    assert!(watch_only());
+    let start = json!({"kind":"true","cwd":folder});
+    let refused = timeout(WAIT, conn.call("dispatch.start", start.clone()))
+        .await
+        .unwrap();
+    assert!(refused.is_err());
+    relay(&["allow-input", &device]);
+    let started = timeout(WAIT, conn.call("dispatch.start", start))
+        .await
+        .unwrap();
+    assert!(!watch_only());
+    assert!(
+        started.is_err(),
+        "the local edit must not authorize a service by itself"
+    );
+}
+
+/// An imported Axon identity can no longer claim diagnostic privileges
+/// merely by reaching a paired computer through the public relay.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires AXON_BIN built with --features mls"]
+async fn axon_cannot_inherit_an_echo_grant_after_a_legacy_import() {
+    let f = Fixture::new();
+    let (_service, url) = f.start(&[ALICE]).await;
+    let alice = person(&url, ALICE).await;
+    accept(&alice, NAME, LAPTOP).await;
+    let file = f.dir.path().join("alice.key");
+    std::fs::write(&file, [ALICE; 32]).unwrap();
+    let member = plexus_mls::endpoint_from_key_file(b"test device", &file).unwrap();
+    let id = Sql::open(f.dir.path().join("relay/relay.db"))
+        .unwrap()
+        .query_row(
+            "SELECT id FROM admissions WHERE public_key=?1",
+            [key(LAPTOP).principal()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let group = Paired::with_device(
+        &f.local_dir(LAPTOP),
+        NAME,
+        key(LAPTOP).principal(),
+        id,
+        member,
+    );
+    let owner = key(ALICE);
+    let hex = owner.principal().strip_prefix("key:").unwrap();
+    let state = f.dir.path().join("data/axon/mls").join(hex).join(NAME);
+    drop(plexus_mls::State::create(&state, &group.device).unwrap());
+    let _local = f.local_process();
+    connected(&alice, true).await;
+    let port = url.trim_end_matches('/').rsplit(':').next().unwrap();
+    let out = timeout(
+        WAIT,
+        Command::new(std::env::var_os("AXON_BIN").unwrap())
+            .env("XDG_DATA_HOME", f.dir.path().join("data"))
+            .env("XDG_CACHE_HOME", f.dir.path().join("cache"))
+            .args(["-j", "--key-file"])
+            .arg(file)
+            .args(["--server-key", key(RELAY).principal()])
+            .arg(format!("mls://127.0.0.1:{port}/{NAME}"))
+            .args(["echo", "say", "--text", "hello"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hello"));
+    let reason = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    assert!(
+        reason.contains("closed")
+            || reason.contains("disconnected")
+            || reason.contains("session to laptop ended"),
+        "{reason}"
+    );
 }
