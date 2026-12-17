@@ -13,7 +13,7 @@ mkdir -p build/pkg dist/pkg
 PLEXUS_DATA= cargo run --locked --quiet --manifest-path ../Cargo.toml --example browser-ir -- "$PWD/build"
 cargo build --locked --manifest-path ../../plexus-gen/Cargo.toml
 for name in echo dispatch provisioning desktop turn transfer; do
-  cargo run --locked --quiet --manifest-path ../locus/Cargo.toml --example echo-ir -- "$name" > "build/$name.json"
+  cargo run --locked --quiet --manifest-path ../../plexus-locus/Cargo.toml --example echo-ir -- "$name" > "build/$name.json"
 done
 for name in simple-relay outbox echo dispatch provisioning desktop turn transfer; do
   "$CARGO_TARGET_DIR/debug/plexus-gen" ts "build/$name.json" > "build/$name.plexus.ts"

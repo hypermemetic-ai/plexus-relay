@@ -1,19 +1,19 @@
-# simple-relay
+# plexus-relay
 
 ## Build boundaries
 
 | Entry point | Workspace | Output |
 | --- | --- | --- |
 | Delivery server | `Cargo.toml` | `simple-relay` |
-| Computer runtime | `locus/Cargo.toml` (formerly `local-relay/`) | `locus` |
-| Desktop service | `locus/desktop/` (formerly `plexus-desktop/`) | library |
-| Agent service | sibling `agent-terminal/` | `plexus-dispatch` |
+| Computer runtime | `../plexus-locus/Cargo.toml` (formerly `local-relay/`) | `locus` |
+| Desktop service | `../plexus-desktop/` | library |
+| Agent service | sibling `plexus-dispatch/` | `plexus-dispatch` |
 
 Each workspace has its own lockfile. The host links the client of the relay crate with default features disabled. Its integration tests use the server as a development dependency. The browser contract check builds both workspaces.
 
 ```sh
 cargo build --locked --bin simple-relay
-cargo build --locked --manifest-path locus/Cargo.toml --bin locus
+cargo build --locked --manifest-path ../plexus-locus/Cargo.toml --bin locus
 check/build-boundaries
 ```
 
@@ -32,7 +32,7 @@ browser ↔ relay (sealed messages) ↔ locus (computer)
 
 Install the locus on the computer. The `plexus-locus` package builds `locus` and the compatibility commands `relay` and `local-relay`. They share keys, pairing state and configuration.
 
-Build beside the `agent-terminal` checkout, which provides the `plexus-dispatch` crate.
+Build beside the `plexus-dispatch` checkout, which provides the `plexus-dispatch` crate.
 Locus mounts Dispatch on the owner, paired and group connections. They share
 a session registry. Each connection retains its own access checks.
 Writers call `dispatch.catalog` with a listed program and folder, then
@@ -61,7 +61,7 @@ grants no access to the original text, terminal or execution authority.
 The issuer signs `computer_peers` separately from `provider_peers`. A
 registration change retires dependent sessions.
 
-Use [Dispatch's conversation protocol](../agent-terminal/README.md#continuing-a-conversation-across-computers)
+Use [Dispatch's conversation protocol](../plexus-dispatch/README.md#continuing-a-conversation-across-computers)
 for a reviewed handoff. Assign and submit on the selected session, then
 query `dispatch.delivery` there if the acknowledgement is lost. Keep
 uncertain drafts on that destination. An offline computer's history needs
@@ -74,12 +74,12 @@ IR with `echo-ir` and runs `plexus-gen ts` to generate `DispatchClient`.
 `Terminals` extends it with terminal follow and reconnect behavior.
 Upgrade the daemon and clients together.
 
-The optional [managed provider setup](locus/PROVIDERS.md) describes
+The optional [managed provider setup](../plexus-locus/PROVIDERS.md) describes
 the separate owner authorization, public identity pins and limits of sharing
 across computers. The browser binds the generated `ProvisioningClient`
 only on an eligible connection.
 
-[plexus-desktop](locus/desktop/README.md) owns desktop sessions, TURN settings and transfer permissions. The locus supplies the authenticated device and its current access.
+[plexus-desktop](../plexus-desktop/README.md) owns desktop sessions, TURN settings and transfer permissions. The locus supplies the authenticated device and its current access.
 
 Use `Locus::with_service` to register another service locally. The controller checks the paired device at connection time. Each service must enforce its own permissions on each call. Use `Device::can_write()` for the current input permission.
 
@@ -101,7 +101,7 @@ For a local device, build and issue its first invitation on the machine. Choose 
 
 ```sh
 cargo build --locked --target-dir target --workspace
-cargo build --locked --manifest-path locus/Cargo.toml --target-dir target --bin locus
+cargo build --locked --manifest-path ../plexus-locus/Cargo.toml --target-dir target --bin locus
 target/debug/locus pair --name laptop --origin http://localhost:43117
 ```
 
@@ -328,12 +328,12 @@ Use the `key:…` identifier printed by `relay devices`; the `mls:…` name an e
 
 ## Axon walkthrough
 
-Run these commands in `simple-relay/` with the supplied Plexus checkouts beside it. Build the LLINK-9 version of Axon for its keyed-child syntax.
+Run these commands in `plexus-relay/` with the supplied Plexus checkouts beside it. Build the matching sibling version of Axon for its keyed-child syntax.
 
 ```sh
 cargo build --locked --workspace --target-dir target
-cargo build --locked --manifest-path locus/Cargo.toml --target-dir target --bin locus
-cargo build --locked --manifest-path ../../LLINK-9-work/axon/Cargo.toml \
+cargo build --locked --manifest-path ../plexus-locus/Cargo.toml --target-dir target --bin locus
+cargo build --locked --manifest-path ../axon/Cargo.toml \
   --bin axon --target-dir target/axon-build
 ```
 

@@ -28,7 +28,7 @@ fn axon() -> &'static Path {
                 "build",
                 "--locked",
                 "--manifest-path",
-                "../../LLINK-9-work/axon/Cargo.toml",
+                "../axon/Cargo.toml",
                 "--bin",
                 "axon",
                 "--target-dir",
@@ -36,7 +36,7 @@ fn axon() -> &'static Path {
             ])
             .status()
             .unwrap();
-        assert!(ok.success(), "building Axon from the LLINK-9 checkout");
+        assert!(ok.success(), "building Axon from the sibling checkout");
         root.join("target/axon-build/debug/axon")
     })
 }

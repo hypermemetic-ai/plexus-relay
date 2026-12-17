@@ -8,7 +8,7 @@ if grep -E '^(plexus-(locus|desktop|dispatch)|enigo|xcap|x11rb) ' "$tmp/server";
   echo 'Relay server depends on a host component' >&2
   exit 1
 fi
-cargo tree --locked --manifest-path locus/Cargo.toml -p plexus-locus -e normal,build,features -i plexus-relay "$@" >"$tmp/host"
+cargo tree --locked --manifest-path ../plexus-locus/Cargo.toml -p plexus-locus -e normal,build,features -i plexus-relay "$@" >"$tmp/host"
 grep -q '^plexus-relay v' "$tmp/host"
 if grep -E 'plexus-relay feature "(server|default)"' "$tmp/host"; then
   echo 'Locus enables the relay server' >&2

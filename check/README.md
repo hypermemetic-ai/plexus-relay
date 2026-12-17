@@ -8,7 +8,7 @@ The non-member gets the whole service database, log, frames, and service TLS see
 
 ## Run record, 2026-12-03
 
-From `simple-relay/` with Node 24.20.0, Playwright 1.62.1 and headless Chromium 151.0.7922.34, using Chromium's virtual CTAP2 authenticator with user verification enabled. The command exited 0.
+From `plexus-relay/` with Node 24.20.0, Playwright 1.62.1 and headless Chromium 151.0.7922.34, using Chromium's virtual CTAP2 authenticator with user verification enabled. The command exited 0.
 
 ```sh
 ./check/run.sh > target/relay-check-final.log 2>&1
@@ -107,7 +107,7 @@ After `./check/run.sh` builds the browser and binaries, run `node check/profile-
 
 ### Commands for this measurement
 
-Run from `simple-relay/`. The `target/` profile scripts were disposable instrumented copies of the test and its fixture. The acceptance and regression tests in `check/` run directly from the checkout.
+Run from `plexus-relay/`. The `target/` profile scripts were disposable instrumented copies of the test and its fixture. The acceptance and regression tests in `check/` run directly from the checkout.
 
 | Command | Observed result |
 | --- | --- |
@@ -125,7 +125,7 @@ Run from `simple-relay/`. The `target/` profile scripts were disposable instrume
 | `TMPDIR="$PWD/target" node --test --test-name-pattern='aborted open\|lost send reply\|transfers its outbox reader' check/relay.test.mjs check/prototype.test.mjs` | Three passed |
 | `TMPDIR="$PWD/target" node --test check/channel-performance.test.mjs` | Five passed. An earlier test snapshot raced the durable append. The final test waits for saturation and verifies every ciphertext size against SQLite |
 | `TMPDIR="$PWD/target" node --test check/terminal-performance.test.mjs` | Final run passed. The repeat measurements and misses appear above |
-| `cargo fmt -p plexus-relay -- --check`, `cargo fmt --manifest-path locus/Cargo.toml -p plexus-locus -- --check` and `git diff --check` | Both passed |
+| `cargo fmt -p plexus-relay -- --check`, `cargo fmt --manifest-path ../plexus-locus/Cargo.toml -p plexus-locus -- --check` and `git diff --check` | Both passed |
 
 For the additional SQLite profile, the scratch directory used `prof="$PWD/target/sqlite-profile"` and `base="$prof/old/w/simple-relay"`. These commands built the original sources and executed both profiles. Both terminal runs passed their assertions.
 
@@ -140,7 +140,7 @@ python3 target/sqlite-profile/report.py
 
 ## Native build and regression checks
 
-All commands below ran from `simple-relay/` on 2026-12-03.
+All commands below ran from `plexus-relay/` on 2026-12-03.
 
 | Command | Result |
 | --- | --- |
@@ -156,7 +156,7 @@ All commands below ran from `simple-relay/` on 2026-12-03.
 | `AXON_BIN="$PWD/target/axon-build/debug/axon" cargo test --locked -p simple-relay --test axon --target-dir target axon_reads_the_same_outbox_after_a_process_restart` | 1 passed |
 | `cargo build --release --locked -p simple-relay --example check-service --target-dir target` | Built |
 | `target/release/examples/check-service` | Exited 1 with “check-service requires a debug build” before binding |
-| `cargo fmt -p plexus-relay -- --check`, `cargo fmt --manifest-path locus/Cargo.toml -p plexus-locus -- --check`, `rustfmt --edition 2024 --check locus/tests/support/registration.rs`, `git diff --check` | Passed |
+| `cargo fmt -p plexus-relay -- --check`, `cargo fmt --manifest-path ../plexus-locus/Cargo.toml -p plexus-locus -- --check`, `rustfmt --edition 2024 --check locus/tests/support/registration.rs`, `git diff --check` | Passed |
 
 ## Dependency notes
 

@@ -1,6 +1,5 @@
 [workspace]
 members = ["client-check"]
-exclude = ["locus"]
 resolver = "3"
 
 [package]

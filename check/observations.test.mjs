@@ -1,4 +1,4 @@
-// Run only in the throwaway display created by locus/desktop/check-observations.
+// Run only in the throwaway display created by ../plexus-desktop/check-observations.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { join, resolve } from "node:path";
