@@ -1,0 +1,35 @@
+name: RELAY-35 installed provider
+on:
+  push:
+    branches: ['RELAY-35/installed']
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: check/native
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - name: Install, compare and exercise the native provider
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=
+          if [[ "$RUNNER_OS" == Windows ]]; then ext=.exe; fi
+          probe="./target/debug/desktop-probe$ext"
+          "$probe" install
+          if [[ "$RUNNER_OS" == Windows ]]; then HOME=$(cygpath -u "$USERPROFILE"); fi
+          installed="$HOME/.local/share/locus/bin/locus$ext"
+          cmp "$probe" "$installed"
+          "$installed"
